@@ -16,7 +16,7 @@ using EllipsePolygon = SixLabors.ImageSharp.Drawing.EllipsePolygon;
 using IPath = SixLabors.ImageSharp.Drawing.IPath;
 using LinearLineSegment = SixLabors.ImageSharp.Drawing.LinearLineSegment;
 using Polygon = SixLabors.ImageSharp.Drawing.Polygon;
-using RectangularPolygon = SixLabors.ImageSharp.Drawing.RectangularPolygon;
+using RectanglePolygon = SixLabors.ImageSharp.Drawing.RectanglePolygon;
 
 namespace Sanakan.Services
 {
@@ -35,14 +35,14 @@ namespace Sanakan.Services
 
         private const string SiteStatsBackground = "#131217";
         private const string SiteStatsAccent = "#A77BF3";
-        private const string SiteStatsCompleted = "#6FD47E";
+        private const string SiteStatsCompleted = "#34C38F";
         private const string SiteStatsTextBright = "#F2F0F7";
         private const string SiteStatsTextDim = "#C4BFCE";
         private const string SiteStatsLine = "#34303F";
         private const string SiteStatsTrack = "#2A2733";
 
         // order matches ISeriesStatus: in progress, completed, skipped, on hold, dropped, in plan
-        private static readonly string[] SiteStatsStatusColors = { SiteStatsAccent, SiteStatsCompleted, "#8A8A8F", "#F5C445", "#F0525C", "#4FC3E8" };
+        private static readonly string[] SiteStatsStatusColors = { "#56B4E9", SiteStatsCompleted, "#94A3B8", "#E9B44C", "#E76F68", "#A78BFA" };
         private static readonly string[] SiteStatsAnimeLabels = { "Oglądam:", "Obejrzane:", "Pomijam:", "Wstrzymane:", "Porzucone:", "Planuję:" };
         private static readonly string[] SiteStatsMangaLabels = { "Czytam:", "Przeczytane:", "Pomijam:", "Wstrzymane:", "Porzucone:", "Planuję:" };
 
@@ -53,6 +53,9 @@ namespace Sanakan.Services
         {
             public bool HasData => (Status?.Total ?? 0) > 0 || Entries.Count > 0;
         }
+
+        internal static ulong GetSiteStatsTitleCount(ISeriesStatus status)
+            => (status?.InProgress ?? 0) + (status?.Completed ?? 0) + (status?.OnHold ?? 0) + (status?.Dropped ?? 0);
 
         private static string FormatSiteStatsNumber(ulong value)
             => value.ToString("#,0", System.Globalization.CultureInfo.InvariantCulture).Replace(',', ' ');
@@ -109,17 +112,17 @@ namespace Sanakan.Services
                 HorizontalAlignment = alignment,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            image.Mutate(c => c.DrawText(options, text, GetOrCreateColor(color)));
+            image.Mutate(x => x.Paint(c => c.DrawText(options, text, Brushes.Solid(GetOrCreateColor(color)), null)));
         }
 
         private string TrimSiteStatsText(string text, Font font, float maxWidth)
         {
             text ??= "";
-            if (TextMeasurer.MeasureSize(text, new TextOptions(font)).Width <= maxWidth)
+            if (TextMeasurer.MeasureBounds(text, new TextOptions(font)).Width <= maxWidth)
                 return text;
 
             var length = text.Length;
-            while (length > 1 && TextMeasurer.MeasureSize($"{text.Substring(0, length).TrimEnd()}…", new TextOptions(font)).Width > maxWidth)
+            while (length > 1 && TextMeasurer.MeasureBounds($"{text.Substring(0, length).TrimEnd()}…", new TextOptions(font)).Width > maxWidth)
                 --length;
 
             return $"{text.Substring(0, length).TrimEnd()}…";
@@ -153,13 +156,16 @@ namespace Sanakan.Services
 
         private void DrawSiteStatsClapperIcon(Image image, float cx, float cy, Color color)
         {
-            image.Mutate(x => x
-                .Draw(color, 2f, GetRoundedRectPath(cx - 13, cy - 4, 26, 14, 2))
-                .Draw(color, 2f, new RectangularPolygon(cx - 13, cy - 10, 26, 6))
-                .DrawLine(color, 2f, new PointF(cx - 8, cy - 4), new PointF(cx - 4, cy - 10))
-                .DrawLine(color, 2f, new PointF(cx - 1, cy - 4), new PointF(cx + 3, cy - 10))
-                .DrawLine(color, 2f, new PointF(cx + 6, cy - 4), new PointF(cx + 10, cy - 10))
-                .DrawLine(color, 2f, new PointF(cx - 7, cy + 4), new PointF(cx + 2, cy + 4)));
+            var pen = Pens.Solid(color, 2f);
+            image.Mutate(x => x.Paint(c =>
+            {
+                c.Draw(pen, GetRoundedRectPath(cx - 13, cy - 4, 26, 14, 2));
+                c.Draw(pen, new RectanglePolygon(cx - 13, cy - 10, 26, 6));
+                c.DrawLine(pen, new PointF(cx - 8, cy - 4), new PointF(cx - 4, cy - 10));
+                c.DrawLine(pen, new PointF(cx - 1, cy - 4), new PointF(cx + 3, cy - 10));
+                c.DrawLine(pen, new PointF(cx + 6, cy - 4), new PointF(cx + 10, cy - 10));
+                c.DrawLine(pen, new PointF(cx - 7, cy + 4), new PointF(cx + 2, cy + 4));
+            }));
         }
 
         private void DrawSiteStatsBookIcon(Image image, float cx, float cy, Color color)
@@ -169,14 +175,22 @@ namespace Sanakan.Services
             var right = new Polygon(new LinearLineSegment(new PointF(cx + 1, cy - 7), new PointF(cx + 13, cy - 10),
                 new PointF(cx + 13, cy + 7), new PointF(cx + 1, cy + 10)));
 
-            image.Mutate(x => x.Draw(color, 2f, left).Draw(color, 2f, right));
+            var pen = Pens.Solid(color, 2f);
+            image.Mutate(x => x.Paint(c =>
+            {
+                c.Draw(pen, left);
+                c.Draw(pen, right);
+            }));
         }
 
         private void DrawSiteStatsClockIcon(Image image, float cx, float cy, Color color)
         {
-            image.Mutate(x => x
-                .Draw(color, 2f, new EllipsePolygon(cx, cy, 11))
-                .DrawLine(color, 2f, new PointF(cx, cy - 6), new PointF(cx, cy), new PointF(cx + 4, cy + 3)));
+            var pen = Pens.Solid(color, 2f);
+            image.Mutate(x => x.Paint(c =>
+            {
+                c.Draw(pen, new EllipsePolygon(cx, cy, 11));
+                c.DrawLine(pen, new PointF(cx, cy - 6), new PointF(cx, cy), new PointF(cx + 4, cy + 3));
+            }));
         }
 
         private Image<Rgba32> GetSiteStatsBar(ISeriesStatus status, int width, int height)
@@ -184,7 +198,7 @@ namespace Sanakan.Services
             const int gap = 3;
             const int minSegment = 4;
 
-            var bar = new Image<Rgba32>(width, height, GetOrCreateColor(SiteStatsTrack));
+            var bar = new Image<Rgba32>(width, height, GetOrCreateColor(SiteStatsTrack).ToPixel<Rgba32>());
             ulong[] values = { status?.InProgress ?? 0, status?.Completed ?? 0, status?.Skipped ?? 0,
                 status?.OnHold ?? 0, status?.Dropped ?? 0, status?.InPlan ?? 0 };
 
@@ -198,23 +212,47 @@ namespace Sanakan.Services
                 var longest = Array.IndexOf(lengths, lengths.Max());
                 lengths[longest] += available - lengths.Sum();
 
-                bar.Mutate(x => x.Clear(Color.Transparent));
-                var offset = 0;
-                for (int i = 0; i < lengths.Length; i++)
+                bar.Mutate(x => x.Paint(c =>
                 {
-                    if (lengths[i] <= 0) continue;
+                    c.Clear(Brushes.Solid(Color.Transparent));
+                    var offset = 0;
+                    for (int i = 0; i < lengths.Length; i++)
+                    {
+                        if (lengths[i] <= 0) continue;
 
-                    var segment = new RectangularPolygon(offset, 0, lengths[i], height);
-                    bar.Mutate(x => x.Fill(GetOrCreateColor(SiteStatsStatusColors[i]), segment));
-                    offset += lengths[i] + gap;
-                }
+                        c.Fill(Brushes.Solid(GetOrCreateColor(SiteStatsStatusColors[i])), new RectanglePolygon(offset, 0, lengths[i], height));
+                        offset += lengths[i] + gap;
+                    }
+                }));
             }
 
             bar.Mutate(x => x.Round(height / 2f));
             return bar;
         }
 
-        private void DrawSiteStatsHeader(Image image, Image avatar, string name, string rank, string color)
+        // more planned and skipped titles than all the others together
+        internal static bool IsSiteStatsDreamer(params ISeriesStatus[] statuses)
+        {
+            ulong wishful = 0, rest = 0;
+            foreach (var status in statuses)
+            {
+                wishful += (status?.InPlan ?? 0) + (status?.Skipped ?? 0);
+                rest += GetSiteStatsTitleCount(status);
+            }
+            return wishful > rest;
+        }
+
+        internal static string GetSiteStatsSubtitle(SiteStatsKind kind, bool dreamer) => (kind, dreamer) switch
+        {
+            (SiteStatsKind.Anime, false) => "Statystyki anime",
+            (SiteStatsKind.Manga, false) => "Statystyki mangi",
+            (_, false) => "Statystyki anime i mangi",
+            (SiteStatsKind.Anime, true) => "Statystyki szaleńca, co tego i tak nie obejrzy",
+            (SiteStatsKind.Manga, true) => "Statystyki szaleńca, co tego i tak nie przeczyta",
+            (_, true) => "Statystyki szaleńca, co tego i tak nie obejrzy ani nie przeczyta",
+        };
+
+        private void DrawSiteStatsHeader(Image image, Image avatar, string name, string rank, string color, string subtitle)
         {
             var background = GetOrCreateColor(SiteStatsBackground);
             if (avatar != null)
@@ -228,10 +266,12 @@ namespace Sanakan.Services
             var fade = new LinearGradientBrush(new PointF(0, 0), new PointF(SiteStatsWidth, 0), GradientRepetitionMode.None,
                 new ColorStop(0.2f, background), new ColorStop(1f, background.WithAlpha(0.3f)));
 
-            image.Mutate(x => x
-                .Fill(fade, new RectangularPolygon(0, 0, SiteStatsWidth, SiteStatsHeaderHeight))
-                .Fill(GetOrCreateColor("#2A2733"), new RectangularPolygon(0, SiteStatsHeaderHeight - 2, SiteStatsWidth, 2))
-                .Fill(GetOrCreateColor($"#{color}"), GetRoundedRectPath(19, 5, 82, 82, 13)));
+            image.Mutate(x => x.Paint(c =>
+            {
+                c.Fill(fade, new RectanglePolygon(0, 0, SiteStatsWidth, SiteStatsHeaderHeight));
+                c.Fill(Brushes.Solid(GetOrCreateColor("#2A2733")), new RectanglePolygon(0, SiteStatsHeaderHeight - 2, SiteStatsWidth, 2));
+                c.Fill(Brushes.Solid(GetOrCreateColor($"#{color}")), GetRoundedRectPath(19, 5, 82, 82, 13));
+            }));
 
             if (avatar != null)
             {
@@ -239,27 +279,32 @@ namespace Sanakan.Services
             }
             else
             {
-                image.Mutate(x => x.Fill(GetOrCreateColor(SiteStatsTrack), GetRoundedRectPath(22, 8, 76, 76, 10)));
+                image.Mutate(x => x.Paint(c => c.Fill(Brushes.Solid(GetOrCreateColor(SiteStatsTrack)), GetRoundedRectPath(22, 8, 76, 76, 10))));
             }
 
-            image.Mutate(x => x.Fill(GetOrCreateColor(SiteStatsTextBright), new RectangularPolygon(118, 16, 3, 60)));
+            image.Mutate(x => x.Paint(c => c.Fill(Brushes.Solid(GetOrCreateColor(SiteStatsTextBright)), new RectanglePolygon(118, 16, 3, 60))));
 
             var nameFont = GetFontSize(_latoBold, 42, name, SiteStatsWidth - 520);
             DrawSiteStatsText(image, name, nameFont, SiteStatsTextBright, 134, 33);
-            DrawSiteStatsText(image, "Statystyki anime i mangi", GetOrCreateFont(_latoRegular, 22), "#CFCBD8", 135, 69);
-
-            if (string.IsNullOrWhiteSpace(rank))
-                return;
 
             var rankFont = GetOrCreateFont(_latoBold, 22);
-            rank = TrimSiteStatsText(rank.Trim(), rankFont, 300);
-
-            var rankWidth = TextMeasurer.MeasureSize(rank, new TextOptions(rankFont)).Width;
-            var pillWidth = rankWidth + 34;
+            rank = string.IsNullOrWhiteSpace(rank) ? null : TrimSiteStatsText(rank.Trim(), rankFont, 300);
+            var pillWidth = rank == null ? 0 : TextMeasurer.MeasureBounds(rank, new TextOptions(rankFont)).Width + 34;
             var pillX = SiteStatsWidth - 24 - pillWidth;
+
+            var subtitleFont = GetFontSize(_latoRegular, 22, subtitle, pillX - 16 - 135);
+            DrawSiteStatsText(image, subtitle, subtitleFont, "#CFCBD8", 135, 69);
+
+            if (rank == null)
+                return;
+
             var pill = GetRoundedRectPath(pillX, 26, pillWidth, 40, 20);
 
-            image.Mutate(x => x.Fill(background.WithAlpha(0.85f), pill).Draw(GetOrCreateColor($"#{color}"), 2, pill));
+            image.Mutate(x => x.Paint(c =>
+            {
+                c.Fill(Brushes.Solid(background.WithAlpha(0.85f)), pill);
+                c.Draw(Pens.Solid(GetOrCreateColor($"#{color}"), 2), pill);
+            }));
             DrawSiteStatsText(image, rank, rankFont, SiteStatsTextBright, pillX + pillWidth / 2, 45, HorizontalAlignment.Center);
         }
 
@@ -268,9 +313,11 @@ namespace Sanakan.Services
             var fill = Math.Max(6, (float)Math.Min(1, ratio) * width);
             var color = GetOrCreateColor(ratio >= 1 ? SiteStatsCompleted : SiteStatsAccent);
 
-            image.Mutate(c => c
-                .Fill(GetOrCreateColor(SiteStatsTrack), GetRoundedRectPath(x, y, width, 6, 3))
-                .Fill(color, GetRoundedRectPath(x, y, fill, 6, 3)));
+            image.Mutate(ctx => ctx.Paint(c =>
+            {
+                c.Fill(Brushes.Solid(GetOrCreateColor(SiteStatsTrack)), GetRoundedRectPath(x, y, width, 6, 3));
+                c.Fill(Brushes.Solid(color), GetRoundedRectPath(x, y, fill, 6, 3));
+            }));
         }
 
         private void DrawSiteStatsFrame(Image image, int px, int w, int height, SiteStatsPanel data)
@@ -280,11 +327,13 @@ namespace Sanakan.Services
             var accent = GetOrCreateColor(SiteStatsAccent);
             var panel = GetRoundedRectPath(px, py, w, height, 14);
 
-            image.Mutate(x => x
-                .Fill(GetOrCreateColor("#1B1A21"), panel)
-                .Fill(GetOrCreateColor("#23212B"), GetRoundedRectPath(px + 1, py + 1, w - 2, 40, 13))
-                .Fill(GetOrCreateColor("#23212B"), new RectangularPolygon(px + 1, py + 21, w - 2, 20))
-                .Draw(GetOrCreateColor(SiteStatsLine), 2, panel));
+            image.Mutate(x => x.Paint(c =>
+            {
+                c.Fill(Brushes.Solid(GetOrCreateColor("#1B1A21")), panel);
+                c.Fill(Brushes.Solid(GetOrCreateColor("#23212B")), GetRoundedRectPath(px + 1, py + 1, w - 2, 40, 13));
+                c.Fill(Brushes.Solid(GetOrCreateColor("#23212B")), new RectanglePolygon(px + 1, py + 21, w - 2, 20));
+                c.Draw(Pens.Solid(GetOrCreateColor(SiteStatsLine), 2), panel);
+            }));
 
             if (data.Manga) DrawSiteStatsBookIcon(image, px + 36, py + 21, accent);
             else DrawSiteStatsClapperIcon(image, px + 36, py + 21, accent);
@@ -310,7 +359,7 @@ namespace Sanakan.Services
                 if (i > 0)
                 {
                     var divider = px + 10 + columnWidth * i;
-                    image.Mutate(x => x.DrawLine(line, 2, new PointF(divider, py + 56), new PointF(divider, py + 110)));
+                    image.Mutate(x => x.Paint(c => c.DrawLine(Pens.Solid(line, 2), new PointF(divider, py + 56), new PointF(divider, py + 110))));
                 }
             }
 
@@ -323,7 +372,7 @@ namespace Sanakan.Services
                 data.Status?.OnHold ?? 0, data.Status?.Dropped ?? 0, data.Status?.InPlan ?? 0 };
 
             var legendFont = GetOrCreateFont(_latoRegular, 20);
-            var labelWidths = data.StatusLabels.Select(x => TextMeasurer.MeasureSize(x, new TextOptions(legendFont)).Width).ToArray();
+            var labelWidths = data.StatusLabels.Select(x => TextMeasurer.MeasureBounds(x, new TextOptions(legendFont)).Width).ToArray();
             for (int i = 0; i < values.Length; i++)
             {
                 var colX = px + (i < 3 ? 22 : 256);
@@ -332,7 +381,7 @@ namespace Sanakan.Services
                 var valueEnd = px + (i < 3 ? 244 : w - 14);
                 var value = FormatSiteStatsNumber(values[i]);
 
-                image.Mutate(x => x.Fill(GetOrCreateColor(SiteStatsStatusColors[i]), new EllipsePolygon(colX + 8, rowY, 8)));
+                image.Mutate(x => x.Paint(c => c.Fill(Brushes.Solid(GetOrCreateColor(SiteStatsStatusColors[i])), new EllipsePolygon(colX + 8, rowY, 8))));
                 DrawSiteStatsText(image, data.StatusLabels[i], legendFont, "#D6D2DE", colX + 26, rowY);
                 DrawSiteStatsText(image, value, GetFontSize(_latoBold, 20, value, valueEnd - valueX), SiteStatsTextBright, valueX, rowY);
             }
@@ -365,7 +414,7 @@ namespace Sanakan.Services
                 }
                 else
                 {
-                    image.Mutate(x => x.Fill(rowLine, GetRoundedRectPath(px + 22, top + 5, 50, 50, 6)));
+                    image.Mutate(x => x.Paint(c => c.Fill(Brushes.Solid(rowLine), GetRoundedRectPath(px + 22, top + 5, 50, 50, 6))));
                 }
 
                 DrawSiteStatsText(image, TrimSiteStatsText(entry.Title, titleFont, w - 108), titleFont, SiteStatsTextBright, px + 86, top + 19);
@@ -376,7 +425,7 @@ namespace Sanakan.Services
 
                 if (i < data.Entries.Count - 1)
                 {
-                    image.Mutate(x => x.DrawLine(rowLine, 1.5f, new PointF(px + 22, top + SiteStatsRowHeight), new PointF(px + w - 22, top + SiteStatsRowHeight)));
+                    image.Mutate(x => x.Paint(c => c.DrawLine(Pens.Solid(rowLine, 1.5f), new PointF(px + 22, top + SiteStatsRowHeight), new PointF(px + w - 22, top + SiteStatsRowHeight))));
                 }
             }
         }
@@ -392,7 +441,7 @@ namespace Sanakan.Services
             DrawSiteStatsFrame(image, px, w, height, data);
             DrawSiteStatsSummary(image, px, data);
 
-            image.Mutate(x => x.DrawLine(GetOrCreateColor(SiteStatsLine), 2, new PointF(px + 22, py + 244), new PointF(px + w - 22, py + 244)));
+            image.Mutate(x => x.Paint(c => c.DrawLine(Pens.Solid(GetOrCreateColor(SiteStatsLine), 2), new PointF(px + 22, py + 244), new PointF(px + w - 22, py + 244))));
             DrawSiteStatsList(image, px, w, py + SiteStatsListHeaderY, py + height, data);
         }
 
@@ -407,29 +456,55 @@ namespace Sanakan.Services
             DrawSiteStatsFrame(image, px, w, height, data);
             DrawSiteStatsSummary(image, px, data);
 
-            image.Mutate(x => x.DrawLine(GetOrCreateColor(SiteStatsLine), 2, new PointF(divider, py + 56), new PointF(divider, py + height - 16)));
+            image.Mutate(x => x.Paint(c => c.DrawLine(Pens.Solid(GetOrCreateColor(SiteStatsLine), 2), new PointF(divider, py + 56), new PointF(divider, py + height - 16))));
             DrawSiteStatsList(image, divider, w - SiteStatsPanelWidth, py + 68, py + height, data);
         }
 
-        private void DrawSiteStatsEmpty(Image image, int height)
+        public enum SiteStatsKind { All, Anime, Manga }
+
+        private void DrawSiteStatsEmpty(Image image, int height, SiteStatsKind kind)
         {
             const int py = SiteStatsPanelY;
             const int px = 16;
             const int w = SiteStatsWidth - 32;
 
             var panel = GetRoundedRectPath(px, py, w, height, 14);
-            image.Mutate(x => x.Fill(GetOrCreateColor("#1B1A21"), panel).Draw(GetOrCreateColor(SiteStatsLine), 2, panel));
+            image.Mutate(x => x.Paint(c =>
+            {
+                c.Fill(Brushes.Solid(GetOrCreateColor("#1B1A21")), panel);
+                c.Draw(Pens.Solid(GetOrCreateColor(SiteStatsLine), 2), panel);
+            }));
 
             var accent = GetOrCreateColor(SiteStatsAccent);
-            DrawSiteStatsClapperIcon(image, SiteStatsWidth / 2f - 20, py + 32, accent);
-            DrawSiteStatsBookIcon(image, SiteStatsWidth / 2f + 20, py + 32, accent);
+            switch (kind)
+            {
+                case SiteStatsKind.Anime:
+                    DrawSiteStatsClapperIcon(image, SiteStatsWidth / 2f, py + 32, accent);
+                    break;
+
+                case SiteStatsKind.Manga:
+                    DrawSiteStatsBookIcon(image, SiteStatsWidth / 2f, py + 32, accent);
+                    break;
+
+                default:
+                    DrawSiteStatsClapperIcon(image, SiteStatsWidth / 2f - 20, py + 32, accent);
+                    DrawSiteStatsBookIcon(image, SiteStatsWidth / 2f + 20, py + 32, accent);
+                    break;
+            }
+
+            var text = kind switch
+            {
+                SiteStatsKind.Anime => "Na liście nie ma jeszcze żadnego obejrzanego anime.",
+                SiteStatsKind.Manga => "Na liście nie ma jeszcze żadnej przeczytanej mangi.",
+                _ => "Na liście nie ma jeszcze żadnego obejrzanego anime ani przeczytanej mangi.",
+            };
 
             DrawSiteStatsText(image, "Nic tu jeszcze nie ma", GetOrCreateFont(_latoBold, 26), SiteStatsTextBright, SiteStatsWidth / 2f, py + 66, HorizontalAlignment.Center);
-            DrawSiteStatsText(image, "Na liście nie ma jeszcze żadnego obejrzanego anime ani przeczytanej mangi.",
-                GetOrCreateFont(_latoRegular, 20), SiteStatsTextDim, SiteStatsWidth / 2f, py + 98, HorizontalAlignment.Center);
+            DrawSiteStatsText(image, text, GetOrCreateFont(_latoRegular, 20), SiteStatsTextDim, SiteStatsWidth / 2f, py + 98, HorizontalAlignment.Center);
         }
 
-        public async Task<Image<Rgba32>> GetSiteStatisticAsync(IUserInfo shindenInfo, Discord.Color color, List<ILastReaded> lastRead = null, List<ILastWatched> lastWatch = null)
+        public async Task<Image<Rgba32>> GetSiteStatisticAsync(IUserInfo shindenInfo, Discord.Color color, List<ILastReaded> lastRead = null, List<ILastWatched> lastWatch = null,
+            SiteStatsKind kind = SiteStatsKind.All)
         {
             if (color == Discord.Color.Default)
                 color = Discord.Color.DarkerGrey;
@@ -452,7 +527,7 @@ namespace Sanakan.Services
                 var stats = shindenInfo?.ListStats;
                 var anime = new SiteStatsPanel("Anime", false, stats?.AnimeStatus, new[]
                 {
-                    (FormatSiteStatsShortNumber(stats?.AnimeStatus?.Total ?? 0), "Tytuły"),
+                    (FormatSiteStatsShortNumber(GetSiteStatsTitleCount(stats?.AnimeStatus)), "Tytuły"),
                     (FormatSiteStatsShortNumber(stats?.EpisodesCount ?? 0), "Odcinki"),
                     (FormatSiteStatsTime(stats?.AnimeTime), "Czas"),
                     (FormatSiteStatsRating(stats?.AnimeMeanScore?.Rating), "Średnia"),
@@ -460,7 +535,7 @@ namespace Sanakan.Services
 
                 var manga = new SiteStatsPanel("Manga", true, stats?.MangaStatus, new[]
                 {
-                    (FormatSiteStatsShortNumber(stats?.MangaStatus?.Total ?? 0), "Tytuły"),
+                    (FormatSiteStatsShortNumber(GetSiteStatsTitleCount(stats?.MangaStatus)), "Tytuły"),
                     (FormatSiteStatsShortNumber(stats?.ChaptersCount ?? 0), "Rozdziały"),
                     (FormatSiteStatsTime(stats?.MangaTime), "Czas"),
                     (FormatSiteStatsRating(stats?.MangaMeanScore?.Rating), "Średnia"),
@@ -474,13 +549,14 @@ namespace Sanakan.Services
                     _ => SiteStatsListHeaderY + withData.Max(GetSiteStatsListHeight),
                 };
 
-                var image = new Image<Rgba32>(SiteStatsWidth, SiteStatsPanelY + panelHeight + 16, GetOrCreateColor(SiteStatsBackground));
-                DrawSiteStatsHeader(image, avatar, shindenInfo?.Name ?? "", shindenInfo?.Rank, color.RawValue.ToString("X6"));
+                var image = new Image<Rgba32>(SiteStatsWidth, SiteStatsPanelY + panelHeight + 16, GetOrCreateColor(SiteStatsBackground).ToPixel<Rgba32>());
+                DrawSiteStatsHeader(image, avatar, shindenInfo?.Name ?? "", shindenInfo?.Rank, color.RawValue.ToString("X6"),
+                    GetSiteStatsSubtitle(kind, IsSiteStatsDreamer(stats?.AnimeStatus, stats?.MangaStatus)));
 
                 switch (withData.Count)
                 {
                     case 0:
-                        DrawSiteStatsEmpty(image, panelHeight);
+                        DrawSiteStatsEmpty(image, panelHeight, kind);
                         break;
 
                     case 1:

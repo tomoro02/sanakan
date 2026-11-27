@@ -15,6 +15,7 @@ using Sanakan.Services.Supervisor;
 using Sanakan.Services.Time;
 using Sanakan.ShindenCompat;
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 
 namespace Sanakan
@@ -57,42 +58,112 @@ namespace Sanakan
 
         public async Task MainAsync()
         {
-            ImageProcessing.LimitMemoryPool();
-            LoadConfig();
-            MigrateConfig();
-            ValidateConfig();
+            await StepAsync("config", ExitCodes.BadConfig, () =>
+            {
+                ImageProcessing.LimitMemoryPool();
+                LoadConfig();
+                MigrateConfig();
+                ValidateConfig();
+                return Task.CompletedTask;
+            });
 
-            await EnsureDbIsCreatedAsync();
+            _time = new SystemTime();
+            await StepAsync("database", ExitCodes.Restart, EnsureDbIsCreatedAsync);
 
-            CreateModules();
-            WarnAboutWeakAppKeys();
-            AddSigTermHandler();
+            await StepAsync("modules", ExitCodes.Restart, () =>
+            {
+                CreateModules();
+                WarnAboutWeakAppKeys();
+                AddSigTermHandler();
+                return Task.CompletedTask;
+            });
 
+            var connected = new TaskCompletionSource();
             _client.Ready += () =>
             {
                 _logger.Log($"Discord: connected as {_client.CurrentUser}, guilds: {_client.Guilds.Count}");
+                connected.TrySetResult();
+                return Task.CompletedTask;
+            };
+            // the client logs only errors, a gateway that closes the connection right away would go unnoticed
+            _client.Disconnected += ex =>
+            {
+                if (!connected.Task.IsCompleted)
+                    _logger.LogError(StartupDiagnostics.DescribeDisconnect(ex));
                 return Task.CompletedTask;
             };
 
-            var tmpCnf = _config.Get();
-            await _client.LoginAsync(TokenType.Bot, tmpCnf.BotToken);
-            await _client.SetGameAsync(tmpCnf.Prefix + "pomoc");
-            await _client.StartAsync();
+            await StepAsync("Discord login", ExitCodes.Restart, async () =>
+            {
+                var tmpCnf = _config.Get();
+                await _client.LoginAsync(TokenType.Bot, tmpCnf.BotToken);
+                await _client.SetGameAsync(tmpCnf.Prefix + "pomoc");
+                await _client.StartAsync();
+            });
 
             var serviceCollection = CreateServices();
-            var services = serviceCollection.BuildServiceProvider();
-            _executor.Initialize(services);
-            _sessions.Initialize(services);
-            await _handler.InitializeAsync(services, _helper);
+            await StepAsync("commands", ExitCodes.Restart, async () =>
+            {
+                var services = serviceCollection.BuildServiceProvider();
+                _executor.Initialize(services);
+                _sessions.Initialize(services);
+                await _handler.InitializeAsync(services, _helper);
+            });
 
-            await BotWebHost.StartAsync(_config, serviceCollection, _logger);
+            await StepAsync("API", ExitCodes.Restart, () => BotWebHost.StartAsync(_config, serviceCollection, _logger));
 
-            _heartbeat.Start();
-            _ingest.Start();
+            await StepAsync("background services", ExitCodes.Restart, () =>
+            {
+                _heartbeat.Start();
+                _ingest.Start();
+                _waifu.ImageQueue.Start();
+                return Task.CompletedTask;
+            });
 
             _logger.Log($"Bot: Sanakan {HealthMonitor.GetVersion()} started, API: {BotWebHost.Url}");
 
+            StartLog.Log("Start: waiting for Discord");
+            if (await Task.WhenAny(connected.Task, Task.Delay(StartupDiagnostics.DiscordReadyWarning)) != connected.Task)
+                _logger.LogError(StartupDiagnostics.NotReadyWarning(StartupDiagnostics.DiscordReadyWarning));
+
+            await connected.Task;
+            ReadyMarker.Write(Environment.GetEnvironmentVariable(ReadyMarker.Variable), _logger);
+
             await Task.Delay(-1);
+        }
+
+        private ILogger StartLog => new ConsoleLogger(_config);
+
+        // the last "Start:" line shows where a start that hangs got stuck
+        private async Task StepAsync(string name, int exitCode, Func<Task> step)
+        {
+            StartLog.Log($"Start: {name}");
+            try
+            {
+                // on the thread pool, a step that blocks (the database connection retries) still gets reported
+                var running = Task.Run(step);
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                while (await Task.WhenAny(running, Task.Delay(StartupDiagnostics.SlowStepWarning)) != running)
+                    StartLog.LogError(StartupDiagnostics.SlowStep(name, watch.Elapsed));
+
+                await running;
+            }
+            catch (Exception ex)
+            {
+                StartLog.LogError($"Start: {name} failed: {ex}");
+                StopAfterFailedStart(exitCode);
+            }
+        }
+
+        private static void StopAfterFailedStart(int exitCode)
+        {
+            // F5 in VS Code runs the bot in its own console window, which closes together with the bot
+            if (System.Diagnostics.Debugger.IsAttached)
+            {
+                Console.WriteLine("Press Enter to close.");
+                Console.ReadLine();
+            }
+            Environment.Exit(exitCode);
         }
 
         private static string DescribeDiscordLog(LogMessage log)
@@ -116,7 +187,7 @@ namespace Sanakan
             catch (InvalidOperationException ex)
             {
                 Console.Error.WriteLine($"Config: invalid configuration: {ex.Message}");
-                Environment.Exit(1);
+                StopAfterFailedStart(ExitCodes.BadConfig);
             }
         }
 
@@ -132,8 +203,8 @@ namespace Sanakan
         {
             using (var db = new Database.DatabaseContext(_config))
             {
-                db.EnsureReady();
-                _tags = await TagHelper.CreateAsync(db);
+                db.EnsureReady(new ConsoleLogger(_config));
+                _tags = await TagHelper.CreateAsync(db, _time);
             }
         }
 
@@ -152,13 +223,22 @@ namespace Sanakan
 
             AppDomain.CurrentDomain.ProcessExit += (_, _) => discordLogger.FlushAllAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
 
-            _client = new DiscordSocketClient(new DiscordSocketConfig()
+            var socketConfig = new DiscordSocketConfig()
             {
                 GatewayIntents = GatewayIntents.All & ~GatewayIntents.GuildPresences,
                 LogLevel = LogSeverity.Error,
                 AlwaysDownloadUsers = true,
                 MessageCacheSize = 250
-            });
+            };
+
+            var endpoints = _config.Get();
+            if (!string.IsNullOrWhiteSpace(endpoints.DiscordGatewayUrl))
+                socketConfig.GatewayHost = endpoints.DiscordGatewayUrl;
+            if (!string.IsNullOrWhiteSpace(endpoints.DiscordApiUrl))
+                socketConfig.RestClientProvider = _ => Discord.Net.Rest.DefaultRestClientProvider.Instance(endpoints.DiscordApiUrl);
+
+            _client = new DiscordSocketClient(socketConfig);
+            Extensions.EmbedAuthorBuilderExtension.PublicApiUrl = () => _config.Get().PublicApiUrl;
 
             _client.Log += log =>
             {
@@ -176,14 +256,15 @@ namespace Sanakan
             _health = new HealthMonitor(_client, _shindenClient, _config);
             _heartbeat = new Heartbeat(_health.GetAsync, _config, _logger);
             _ingest = new DiscordIngest(_client, _config, _logger);
-            _time = new SystemTime();
             _apiGuard = new Api.TokenAttemptGuard(_time);
-            MemoryReport.StartStoring(_config, _time, _logger, TimeSpan.FromMinutes(5));
+            if (!BuildInfo.IsDebug)
+                MemoryReport.StartStoring(_config, _time, _logger, TimeSpan.FromMinutes(5));
             _events = new Events(_time);
-            _helper = new Helper(_config, _logger);
+            var fetchProxy = new FetchProxy(_config, _logger);
+            _helper = new Helper(_config, _logger, fetchProxy.CreateHandler(new System.Net.Http.HttpClientHandler { AllowAutoRedirect = false }));
             _expedition = new Expedition(_time);
             _img = new ImageProcessing(_shindenClient,
-                _tags.GetTag(Services.PocketWaifu.TagType.Gallery), logger: _logger);
+                _tags.GetTag(Services.PocketWaifu.TagType.Gallery), logger: _logger, handler: fetchProxy.CreateHandler());
             _scamImages = new ScamImageScanner(_img,
                 new ScamImageStore(Services.Dir.GetResource("ScamHashes.txt")), _logger,
                 () => _config.Get().ScamImageMaxDistance);
@@ -193,6 +274,7 @@ namespace Sanakan
             _executor = new UserBasedExecutor(_logger);
             _eCounter = new EmoteCounter(_client, _time, _logger);
             _sessions = new SessionManager(_client, _executor, _logger);
+            ShutdownCleanup.Register(() => _sessions.EndAllAsync());
             _mod = new Moderator(_logger, _config, _client, _time, _img);
             _daemon = new Daemonizer(_client, _logger, _config);
             _shinden = new Services.Shinden(_shindenClient, _sessions, _img, _logger, _time, Services.Dir.ShindenCache);
@@ -205,7 +287,19 @@ namespace Sanakan
             _shinden.StartSeasonRefresh(TimeSpan.FromHours(1));
             _waifu = new Waifu(_img, _shindenClient, _events, _logger,
                  _expedition, _client, _helper, _time, _shinden, _tags, _config);
-            WishlistRecount.Start(_config, _time, _logger);
+            _img.CurrentCharacterPicture = id => _shinden.GetCurrentPictureAsync(id);
+            _img.CharacterPictureMoved = (id, oldUrl, newUrl) => _waifu.MoveCharacterPictureAsync(id, oldUrl, newUrl);
+            _waifu.ImageQueue = new CardImageQueue((id, force) => _waifu.DrawInBackgroundAsync(id, force), _logger);
+            if (BuildInfo.IsDebug)
+            {
+                StartLog.Log("Start: Debug build, background work that writes to the database is off (penalty sweep, KC recount, "
+                    + "game telemetry, RAM history, profile check, greetings and left users cleanup, safari, experience from messages)");
+            }
+            else
+            {
+                WishlistRecount.Start(_config, _time, _logger);
+                StartTelemetry();
+            }
             _supervisor = new Supervisor(_client, _config, _logger, _mod, _time, _scamImages);
             _greeting = new Greeting(_client, _logger, _config, _executor, _time);
             _exp = new ExperienceManager(_client, _executor, _config, _img, _time, _logger);
@@ -214,13 +308,40 @@ namespace Sanakan
             _profile = new Profile(_client, _shindenClient, _img, _logger, _config, _time, _executor);
         }
 
+        private void StartTelemetry()
+        {
+            var shops = new[] { (ShopType.Normal, CurrencyType.TC), (ShopType.Pvp, CurrencyType.PC), (ShopType.Activity, CurrencyType.AC) };
+            GameTelemetry.Default.ExcludedUsers = () => _config.Get().Dev;
+            GameTelemetry.Default.Start(() => new Database.DatabaseContext(_config), _time, _logger,
+                () => shops.SelectMany(shop => _waifu.GetItemsWithCostForShop(shop.Item1).Select((x, i) => new GameTelemetry.ShopPrice
+                {
+                    Label = _waifu.GetShopItemLabel(shop.Item1, i + 1, x),
+                    Currency = shop.Item2,
+                    Cost = x.Cost,
+                })).ToList());
+
+            // what was counted since the last flush
+            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            {
+                try { GameTelemetry.Default.FlushAsync(() => new Database.DatabaseContext(_config)).GetAwaiter().GetResult(); }
+                catch (Exception ex) { Console.Error.WriteLine($"Telemetry: flush on exit: {ex.Message}"); }
+            };
+        }
+
         private void LoadConfig()
         {
 #if !DEBUG
-            _config = new ConfigManager("Config.json");
+            var (file, debug) = ("Config.json", false);
 #else
-            _config = new ConfigManager("ConfigDebug.json", true);
+            var (file, debug) = ("ConfigDebug.json", true);
 #endif
+            var path = System.IO.Path.GetFullPath(file);
+            var existed = System.IO.File.Exists(path);
+            StartLog.Log($"Start: reading {path}");
+            _config = new ConfigManager(file, debug);
+
+            if (!existed && debug)
+                StartLog.LogError($"Config: {file} did not exist, an empty one was created at {path}, fill it in (BotToken first)");
         }
 
         private void AddSigTermHandler()
@@ -231,11 +352,12 @@ namespace Sanakan
                 _ = Task.Run(async () =>
                 {
                     _logger.Log("Bot: SIGTERM received");
+                    await ShutdownCleanup.RunAsync(_logger, ShutdownCleanup.Timeout);
                     await _client.LogoutAsync();
                     await BotWebHost.StopAsync(TimeSpan.FromSeconds(5));
                     _executor?.Dispose();
                     await Task.Delay(1000);
-                    Environment.Exit(0);
+                    Environment.Exit(ExitCodes.Stop);
                 });
             };
         }

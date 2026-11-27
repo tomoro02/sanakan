@@ -45,10 +45,11 @@ namespace Sanakan.Services.PocketWaifu
 
             ServerCounter = new ConcurrentDictionary<ulong, long>();
             UserCounter = new ConcurrentDictionary<ulong, long>();
-#if !DEBUG
+            if (BuildInfo.IsDebug)
+                return;
+
             _client.MessageReceived += HandleMessageAsync;
             LoadDumpedData();
-#endif
         }
 
         public void DumpData()
@@ -149,7 +150,9 @@ namespace Sanakan.Services.PocketWaifu
             {
                 try
                 {
-                    await Task.Delay(TimeSpan.FromMinutes(5));
+                    // the card is not granted yet, so a bot stopping now just lets it go
+                    using (ShutdownCleanup.DeleteOnShutdown(msg))
+                        await Task.Delay(TimeSpan.FromMinutes(5));
 
                     var usersReacted = await msg.GetReactionUsersAsync(ClaimEmote, 300).FlattenAsync();
                     var users = usersReacted.Where(u => !u.IsBot && u.Id != _client.CurrentUser.Id).ToList();
@@ -175,20 +178,26 @@ namespace Sanakan.Services.PocketWaifu
                             var selected = Fun.GetOneRandomFrom(users);
                             if (!await db.IsUserMutedOnGuildAsync(selected.Id, trashChannel.GuildId))
                             {
-                                var dUser = await db.GetCachedFullUserAsync(selected.Id);
-                                if (dUser != null)
-                                {
-                                    if (!dUser.IsBlacklisted && dUser.GameDeck.MaxNumberOfCards > dUser.GameDeck.Cards.Count)
-                                        winner = selected;
-                                }
+                                if (await CanWinSafariAsync(db, selected.Id))
+                                    winner = selected;
                             }
                             users.Remove(selected);
                         }
                     }
 
                     var exe = GetSafariExe(embed, msg, newCard, pokeImage, trashChannel, winner);
+
+                    // once queued the card is granted, so a failure here must not reach the "escaped" handler
+                    try
+                    {
+                        await msg.RemoveAllReactionsAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError($"Spawn: safari reactions {msg.Id}: {ex.Message}");
+                    }
+
                     await _executor.TryAdd(exe, TimeSpan.FromSeconds(1));
-                    await msg.RemoveAllReactionsAsync();
                 }
                 catch (Exception ex)
                 {
@@ -197,6 +206,12 @@ namespace Sanakan.Services.PocketWaifu
                     await msg.RemoveAllReactionsAsync();
                 }
             });
+        }
+
+        public static async Task<bool> CanWinSafariAsync(Database.DatabaseContext db, ulong userId)
+        {
+            var user = await db.GetUserWithDeckAsync(userId);
+            return user?.GameDeck != null && !user.IsBlacklisted && user.GameDeck.MaxNumberOfCards > await db.CountCardsAsync(userId);
         }
 
         private const string SafariFinishedTitle = "🎯 Polowanie zakończone";
@@ -218,7 +233,8 @@ namespace Sanakan.Services.PocketWaifu
 
                 using (var db = new Database.DatabaseContext(_config))
                 {
-                    var botUser = await db.GetUserOrCreateAsync(winner.Id);
+                    var botUser = await db.GetUserOrCreateWithCardsAsync(winner.Id, _time);
+                    await db.LoadCharacterWishAsync(botUser.GameDeck, newCard.Character);
 
                     newCard.FirstIdOwner = winner.Id;
                     newCard.Affection += botUser.GameDeck.AffectionFromKarma();
@@ -268,7 +284,7 @@ namespace Sanakan.Services.PocketWaifu
                         _logger.LogError($"Spawn: safari: {ex}");
                     }
                 });
-            }), winner.Id);
+            }), winner.Id, reason: "auto:safari");
         }
 
         private async Task SpawnCardAsync(ITextChannel spawnChannel, ITextChannel trashChannel, string mention)
@@ -330,19 +346,20 @@ namespace Sanakan.Services.PocketWaifu
                     var pLimit = _config.Get().PacksPerDay;
                     if (pLimit < 1) pLimit = 3;
 
-                    if (!await TryGrantActivityPacketAsync(db, user.Id, _time.Now(), pLimit)) return;
+                    if (!await TryGrantActivityPacketAsync(db, user.Id, _time, pLimit)) return;
 
                     FireAndForget("Spawn: pakiet", () => channel.SendMessageAsync("", embed: $"{user.Mention} otrzymał pakiet losowych kart.".ToEmbedMessage(EMType.Bot).Build()));
                 }
-            }), user.Id);
+            }), user.Id, reason: "auto:pakiet za aktywność");
 
             _executor.TryAdd(exe, TimeSpan.FromSeconds(1));
         }
 
-        internal static async Task<bool> TryGrantActivityPacketAsync(Database.DatabaseContext db, ulong userId, DateTime now, long packsPerDay)
+        internal static async Task<bool> TryGrantActivityPacketAsync(Database.DatabaseContext db, ulong userId, ISystemTime time, long packsPerDay)
         {
+            var now = time.Now();
             // only time statuses are needed, the full load would read every card of the player
-            var botUser = await db.GetUserOrCreateSimpleAsync(userId);
+            var botUser = await db.GetUserOrCreateSimpleAsync(userId, time);
             if (botUser.IsBlacklisted) return false;
 
             var pCnt = botUser.TimeStatuses.FirstOrDefault(x => x.Type == Database.Models.StatusType.Packet);

@@ -136,6 +136,25 @@ namespace Artifacts
             Assert.Equal("---", (await profile.GetTopUsers(db, TopType.Card)).Last().Value);
         }
 
+        // the dropped ExpCnt index read ties by id from the highest; the query keeps that order without it
+        [Fact]
+        public async Task Top_TiesAreOrderedByIdFromTheHighest()
+        {
+            var path = NewDb();
+            using (var db = new TestDatabase(path))
+            {
+                foreach (var id in new ulong[] { 11, 33, 22 })
+                    db.Users.Add(Player(id, 500, 0));
+                db.Users.Add(Player(44, 900, 0));
+                db.SaveChanges();
+            }
+
+            using var read = new TestDatabase(path);
+            var top = await NewProfile().GetTopUsers(read, TopType.Level);
+
+            Assert.Equal(new ulong[] { 44, 33, 22, 11 }, top.Select(x => x.UserId));
+        }
+
         [Fact]
         public void CardCountStats_KeepsRarityOrderAndSkipsMissing()
         {
@@ -158,7 +177,7 @@ namespace Artifacts
 
             using (var db = new TestDatabase(path))
             {
-                await db.RemoveUserAsync(30);
+                await db.RemoveUserAsync(30, new FixedTime());
                 Assert.DoesNotContain(db.ChangeTracker.Entries<Card>(), x => x.Entity.Id == 500 || x.Entity.Id == 501);
             }
 
@@ -179,7 +198,7 @@ namespace Artifacts
             }
 
             using (var db = new TestDatabase(path))
-                await db.RemoveUserAsync(30);
+                await db.RemoveUserAsync(30, new FixedTime());
 
             using var read = new TestDatabase(path);
             Assert.True(await read.Users.AnyAsync(x => x.Id == 1));
@@ -308,6 +327,68 @@ namespace Artifacts
             var second = await QueryCache.GetOrLoadAsync(db, key, Load, null);
             Assert.Same(first, second);
             Assert.Equal(1, loads);
+        }
+
+        [Fact]
+        public async Task LightUser_LoadsStatusesAndDeckRowWithoutCollections_AndCreatesMissingUser()
+        {
+            var path = NewDb();
+            using (var db = new TestDatabase(path))
+            {
+                var player = Player(10, 0, 0, NewCard(1001, Rarity.A, 50));
+                player.TimeStatuses.Add(StatusType.Daily.NewTimeStatus());
+                player.GameDeck.PVPCoins = 70;
+                player.GameDeck.Items.Add(new Item { Name = "Tort", Type = ItemType.AffectionRecoveryBig, Count = 3 });
+                player.GameDeck.Wishes.Add(new WishlistObject { Type = WishlistObjectType.Character, ObjectId = 5, ObjectName = "x" });
+                db.Users.Add(player);
+                db.SaveChanges();
+            }
+
+            using (var db = new TestDatabase(path))
+            {
+                var user = await db.GetUserOrCreateLightAsync(10, new FixedTime());
+
+                Assert.Single(user.TimeStatuses);
+                Assert.NotNull(user.Stats);
+                Assert.NotNull(user.SMConfig);
+                Assert.Equal(70, user.GameDeck.PVPCoins);
+                Assert.Null(user.GameDeck.Items);
+                Assert.Null(user.GameDeck.Wishes);
+                Assert.Null(user.GameDeck.Cards);
+
+                var created = await db.GetUserOrCreateLightAsync(30, new FixedTime());
+                Assert.Equal(EntityState.Added, db.Entry(created).State);
+                await db.SaveChangesAsync();
+            }
+
+            using (var db = new TestDatabase(path))
+                Assert.True(await db.Users.AnyAsync(x => x.Id == 30));
+        }
+
+        [Fact]
+        public async Task UserWithItems_LoadsOnlyTheItemsOfTheDeck()
+        {
+            var path = NewDb();
+            using (var db = new TestDatabase(path))
+            {
+                var player = Player(10, 0, 0, NewCard(1001, Rarity.A, 50), NewCard(1002, Rarity.B, 10));
+                player.GameDeck.Items.Add(new Item { Name = "Tort", Type = ItemType.AffectionRecoveryBig, Count = 3 });
+                player.GameDeck.Items.Add(new Item { Name = "Lizak", Type = ItemType.AffectionRecoverySmall, Count = 7 });
+                db.Users.Add(player);
+                db.Users.Add(Player(20, 0, 0));
+                db.SaveChanges();
+            }
+
+            using (var db = new TestDatabase(path))
+            {
+                var user = await db.GetUserWithItemsAsync(10);
+
+                Assert.Equal(new[] { ItemType.AffectionRecoverySmall, ItemType.AffectionRecoveryBig }, user.GetAllItems().Select(x => x.Type));
+                Assert.Equal(new long[] { 7, 3 }, user.GetAllItems().Select(x => x.Count));
+                Assert.True(user.GameDeck.Cards == null || user.GameDeck.Cards.Count == 0);
+                Assert.Empty((await db.GetUserWithItemsAsync(20)).GameDeck.Items);
+                Assert.Null(await db.GetUserWithItemsAsync(30));
+            }
         }
     }
 }

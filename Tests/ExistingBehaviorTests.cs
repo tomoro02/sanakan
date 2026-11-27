@@ -396,19 +396,38 @@ namespace Artifacts
     public class ControllerBehaviorTests
     {
         private static WaifuController NewWaifuController(FakeExecutor executor)
-            => ControllerHarness.Attach(new WaifuController(null, null, executor, null, new FakeConfig(), new FixedTime(),
+            => ControllerHarness.Attach(new WaifuController(Sanakan.ShindenCompat.ShindenClient.Create(new Sanakan.Config.Model.ConfigShinden { Token = "t", UserAgent = "tests", Marmolade = "m", BaseUri = "http://127.0.0.1:9/" }, null, null, TimeSpan.FromSeconds(5)), null, executor, null, new FakeConfig(), new FixedTime(),
                 new Sanakan.Services.Shinden(null, null, null, new ListLogger(), new FixedTime()), null, null, null));
 
         [Fact]
-        public async Task UpdateCardInfo_EnqueuesTaskAndReturnsOk()
+        public async Task SyncWithDataByHand_EnqueuesTaskAndReturnsOk()
         {
             var executor = new FakeExecutor();
             var controller = NewWaifuController(executor);
 
-            var result = await controller.UpdateCardInfoAsync(5, new Sanakan.Api.Models.CharacterCardInfoUpdate());
+            var result = await controller.SyncCharacterCardsAsync(5, 0, new Sanakan.Api.Models.CharacterCardInfoUpdate { CharacterName = "x" });
 
             Assert.Equal(200, result.StatusOf());
             Assert.Single(executor.Added);
+        }
+
+        // the card columns are varchar now: a longer name or title is cut by the card, a cut image url would not work
+        [Theory]
+        [InlineData(256, 501, 1, 200)]
+        [InlineData(1, 1, 501, 400)]
+        [InlineData(255, 500, 500, 200)]
+        public async Task SyncWithDataByHand_RejectsOnlyTooLongImageUrl(int name, int title, int image, int status)
+        {
+            var executor = new FakeExecutor();
+            var controller = NewWaifuController(executor);
+
+            var result = await controller.SyncCharacterCardsAsync(5, 0, new Sanakan.Api.Models.CharacterCardInfoUpdate
+            {
+                CharacterName = new string('n', name), CardSeriesTitle = new string('t', title), ImageUrl = new string('i', image)
+            });
+
+            Assert.Equal(status, result.StatusOf());
+            Assert.Equal(status == 200 ? 1 : 0, executor.Added.Count);
         }
 
         [Fact]
@@ -417,9 +436,10 @@ namespace Artifacts
             var executor = new FakeExecutor();
             var controller = NewWaifuController(executor);
 
-            var result = await controller.GiveUserAPacksAsync(5, new List<Sanakan.Api.Models.CardBoosterPack>());
+            var result = await controller.GiveUserAPacksAsync(5, new List<Sanakan.Api.Models.CardBoosterPack>(), "key-1");
 
-            Assert.Equal(500, result.StatusOf());
+            Assert.Equal(400, result.StatusOf());
+            Assert.Equal("Model is Invalid", ApiBody.Message(result));
             Assert.Empty(executor.Added);
         }
 
@@ -428,9 +448,10 @@ namespace Artifacts
         {
             var controller = NewWaifuController(new FakeExecutor());
 
-            var result = await controller.GiveShindenUserAPacksAndOpenAsync(5, new List<Sanakan.Api.Models.CardBoosterPack>());
+            var result = await controller.GiveShindenUserAPacksAndOpenAsync(5, new List<Sanakan.Api.Models.CardBoosterPack>(), "key-1");
             Assert.Null(result.Value);
-            Assert.Equal(500, result.StatusOf());
+            Assert.Equal(400, result.StatusOf());
+            Assert.Equal("Model is Invalid", ApiBody.Message(result.Result));
         }
     }
 }

@@ -13,12 +13,14 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Sanakan.Config;
 using Sanakan.Database.Models;
+using Sanakan.Database.Models.Analytics;
 using Sanakan.Extensions;
 using Sanakan.Preconditions;
 using Sanakan.Services;
 using Sanakan.Services.Commands;
 using Sanakan.Services.Executor;
 using Sanakan.Services.PocketWaifu;
+using Sanakan.Services.PocketWaifu.Fight;
 using Sanakan.Services.Session;
 using Sanakan.Services.Session.Models;
 using Sanakan.Services.Time;
@@ -147,15 +149,15 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var user = await db.GetCachedFullUserAsync(Context.User.Id);
-                if (user == null || user.GameDeck == null || user.GameDeck.Cards.IsNullOrEmpty())
+                var cards = await db.GetAllCardsAsync(Context.User.Id);
+                if (cards.Count == 0)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie masz żadnych kart.".ToEmbedMessage(EMType.Error).Build());
                     return;
                 }
 
                 session.Enumerable = false;
-                session.ListItems = _waifu.GetListInRightOrder(user.GameDeck.Cards, type, tag);
+                session.ListItems = _waifu.GetListInRightOrder(cards, type, tag);
                 if (!string.IsNullOrEmpty(tag) && (tag.Split('|').LastOrDefault()?.Contains("tldr", StringComparison.CurrentCultureIgnoreCase) ?? false))
                 {
                     var res = await _helepr.SendAsFileOnDMAsync(Context.User, session.ListItems
@@ -211,8 +213,8 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserAndDontTrackAsync(Context.User.Id);
-                var itemList = bUser.GetAllItems();
+                var bUser = await db.GetUserWithItemsAsync(Context.User.Id);
+                var itemList = bUser?.GetAllItems();
 
                 if (itemList.IsNullOrEmpty())
                 {
@@ -418,7 +420,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var user = await db.GetUserOrCreateAsync(Context.User.Id);
+                var user = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time);
                 var fig = user.GameDeck.Figures.FirstOrDefault(x => x.IsFocus);
                 if (fig == null)
                 {
@@ -575,14 +577,14 @@ namespace Sanakan.Modules
         [Alias("usewc", "uzyjbk")]
         [Summary("używa przedmiotu")]
         [Remarks("1 1 tak"), RequireWaifuCommandChannel]
-        public async Task UseItemAsync([Summary("nr przedmiotu")] int itemNumber, [Summary("liczba przedmiotów")] string detail = "1", [Summary("czy zamienić część figurki na exp?")] bool itemToExp = false, [Hidden] ulong wid = 0)
+        public async Task UseItemAsync([Summary("nr przedmiotu z listy s.items")] int itemNumber, [Summary("liczba przedmiotów")] string detail = "1", [Summary("czy zamienić część figurki na exp?")] bool itemToExp = false, [Hidden] ulong wid = 0)
             => await UseItemOnCardAsync(itemNumber, wid, detail, itemToExp);
 
         [Command("użyj")]
         [Alias("uzyj", "use")]
         [Summary("używa przedmiotu na karcie")]
         [Remarks("1 4212 2"), RequireWaifuCommandChannel]
-        public async Task UseItemOnCardAsync([Summary("nr przedmiotu")] int itemNumber, [Summary("WID")] ulong wid = 0, [Summary("liczba przedmiotów/link do obrazka/typ gwiazdki")] string detail = "1", [Hidden] bool itemToExp = false)
+        public async Task UseItemOnCardAsync([Summary("nr przedmiotu z listy s.items")] int itemNumber, [Summary("WID")] ulong wid = 0, [Summary("liczba przedmiotów/link do obrazka/typ gwiazdki")] string detail = "1", [Hidden] bool itemToExp = false)
         {
             if (wid != 0 && await BlockDuringExchangeAsync()) return;
 
@@ -599,7 +601,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, wid);
                 var res = await _waifu.UseItemAsync(bUser, Context.User.GetUserNickInGuild(), itemNumber, wid, detail, itemToExp, attachmentUrl);
 
                 if (res.IsError())
@@ -630,7 +632,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateLightAsync(Context.User.Id, _time);
                 if (bUser.PoolType != CharacterPoolType.Anime)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} twoja pula postaci została już wcześniej rozszerzona.".ToEmbedMessage(EMType.Error).Build());
@@ -678,7 +680,7 @@ namespace Sanakan.Modules
             using (var db = new Database.DatabaseContext(Config))
             {
                 await db.Database.OpenConnectionAsync();
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithBoosterPacksAsync(Context.User.Id, _time);
 
                 if (bUser.GameDeck.BoosterPacks.Count < 1)
                 {
@@ -719,7 +721,7 @@ namespace Sanakan.Modules
                     return;
                 }
 
-                if (bUser.GameDeck.Cards.Count + cardsCount > bUser.GameDeck.MaxNumberOfCards)
+                if (await db.CountCardsAsync(bUser.Id) + cardsCount > bUser.GameDeck.MaxNumberOfCards)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie masz w kolekcji miejsca na wszystkie karty z tych pakietów (potrzebujesz {Polish.Count(cardsCount, "wolnego miejsca", "wolnych miejsc", "wolnych miejsc")}).".ToEmbedMessage(EMType.Error).Build());
                     return;
@@ -762,7 +764,9 @@ namespace Sanakan.Modules
                     totalCards.AddRange(cards);
                 }
 
-                var allWWCnt = await db.WishlistCountData.AsQueryable().AsNoTracking().ToListAsync();
+                var characterIds = totalCards.Select(x => x.Character).Distinct().ToList();
+                await db.LoadCharacterWishesAsync(bUser.GameDeck, characterIds);
+                var allWWCnt = await db.WishlistCountData.AsQueryable().AsNoTracking().Where(x => characterIds.Contains(x.Id)).ToListAsync();
                 foreach (var card in totalCards)
                 {
                     // a persistent entry stays on the wishlist and does not change the count
@@ -795,6 +799,7 @@ namespace Sanakan.Modules
                             {
                                 destroyedCards.Add(card);
                                 card.DestroyOrRelease(bUser, changeToRelease);
+                                GameTelemetry.CountDiscardedNewCard(db, card, bUser.Id);
                                 continue;
                             }
                         }
@@ -866,7 +871,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, id);
                 var card = bUser.GameDeck.Cards.FirstOrDefault(x => x.Id == id);
 
                 if (card == null)
@@ -938,7 +943,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, id);
                 var card = bUser.GameDeck.Cards.FirstOrDefault(x => x.Id == id);
 
                 if (card == null)
@@ -1001,7 +1006,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, id, cardToSac);
                 var card = bUser.GameDeck.Cards.FirstOrDefault(x => x.Id == id);
 
                 if (card == null)
@@ -1169,6 +1174,18 @@ namespace Sanakan.Modules
             }
         }
 
+        // without ids the cards tagged as trash are discarded
+        private async Task<User> LoadForDiscardingAsync(Database.DatabaseContext db, ulong[] ids)
+        {
+            var user = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, ids);
+            if (ids.IsNullOrEmpty())
+            {
+                var trashTag = _tags.GetTagId(Services.PocketWaifu.TagType.TrashBin);
+                await db.LoadCardsAsync(user.GameDeck, x => x.Tags.Any(t => t.Id == trashTag));
+            }
+            return user;
+        }
+
         [Command("uwolnij")]
         [Alias("release", "puśmje")]
         [Summary("uwalnia posiadaną kartę(niepodanie kart, uwalnia te oznaczone jako kosz)")]
@@ -1179,7 +1196,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await LoadForDiscardingAsync(db, ids);
                 var res = _waifu.DestroyOrReleaseCards(bUser, ids, true, _tags.GetTagId(Services.PocketWaifu.TagType.TrashBin));
 
                 if (res.IsError())
@@ -1206,7 +1223,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await LoadForDiscardingAsync(db, ids);
                 var res = _waifu.DestroyOrReleaseCards(bUser, ids, false, _tags.GetTagId(Services.PocketWaifu.TagType.TrashBin));
 
                 if (res.IsError())
@@ -1233,7 +1250,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, id);
                 if (bUser.GameDeck.ExpContainer.Level == ExpContainerLevel.Disabled)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie posiadasz jeszcze skrzyni doświadczenia.".ToEmbedMessage(EMType.Error).Build());
@@ -1316,7 +1333,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, ids);
                 var cardsToSac = bUser.GetCards(ids).ToList();
 
                 if (cardsToSac.Count < 1)
@@ -1432,7 +1449,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var botuser = await db.GetUserOrCreateWithUltimateCardsAsync(Context.User.Id, _time);
                 var freeCard = botuser.TimeStatuses.FirstOrDefault(x => x.Type == StatusType.Card);
                 if (freeCard == null)
                 {
@@ -1448,7 +1465,7 @@ namespace Sanakan.Modules
                     return;
                 }
 
-                if (botuser.GameDeck.Cards.Count + 1 > botuser.GameDeck.MaxNumberOfCards)
+                if (await db.CountCardsAsync(botuser.Id) + 1 > botuser.GameDeck.MaxNumberOfCards)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie masz już miejsca na kolejną kartę!".ToEmbedMessage(EMType.Error).Build());
                     return;
@@ -1462,7 +1479,7 @@ namespace Sanakan.Modules
                 }
                 mission.Count(_time.Now());
 
-                freeCard.EndsAt = _time.Now().AddHours(22);
+                freeCard.EndsAt = _time.Now().AddHours(UserExtension.FreeCardCooldownHours);
 
                 var character = await _waifu.GetRandomCharacterAsync(botuser.PoolType);
                 if (character.CharInfo == null)
@@ -1476,6 +1493,7 @@ namespace Sanakan.Modules
                 var card = _waifu.GenerateNewCard(Context.User, character.CharInfo,
                     new List<Rarity>() { Rarity.SS, Rarity.S, Rarity.A });
 
+                await db.LoadCharacterWishAsync(botuser.GameDeck, card.Character);
                 bool isOnUserWishlist = await botuser.GameDeck.RemoveCharacterFromWishListAsync(card.Character, db);
                 card.Affection += botuser.GameDeck.AffectionFromKarma();
                 card.Source = CardSource.Daily;
@@ -1487,6 +1505,7 @@ namespace Sanakan.Modules
                 if (destroyCards > 0 && card.WhoWantsCount < destroyCards && !isOnUserWishlist)
                 {
                     card.DestroyOrRelease(botuser, changeToRelease);
+                    GameTelemetry.CountDiscardedNewCard(db, card, botuser.Id);
                 }
                 else
                 {
@@ -1531,7 +1550,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var botuser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, wid);
                 if (botuser.GameDeck.IsMarketDisabled())
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} wszyscy na twój widok się rozbiegli, nic dziś nie zdziałasz.".ToEmbedMessage(EMType.Error).Build());
@@ -1661,7 +1680,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var botuser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, wid);
                 if (botuser.GameDeck.IsBlackMarketDisabled())
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} halo koleżko, to nie miejsce dla Ciebie!".ToEmbedMessage(EMType.Error).Build());
@@ -1777,7 +1796,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, idsToSac.Append(idToUp).ToArray());
 
                 var cardToUp = bUser.GetCard(idToUp);
                 var cardsToSac = bUser.GetCards(idsToSac).ToList();
@@ -1820,7 +1839,7 @@ namespace Sanakan.Modules
                     totalExp += exp;
 
                     bUser.GameDeck.Cards.Remove(card);
-                    _waifu.DeleteCardImageIfExist(card);
+                    _waifu.DeleteCardImageIfExist(card, false);
                 }
 
                 _ = cardToUp.CalculateCardPower();
@@ -1854,7 +1873,8 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(user.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(user.Id, _time);
+                await db.LoadCardsAsync(bUser.GameDeck, x => x.InCage);
                 var cardsInCage = bUser.GameDeck.Cards.Where(x => x.InCage);
 
                 var cntIn = cardsInCage.Count();
@@ -1873,24 +1893,10 @@ namespace Sanakan.Modules
 
                     // pobierz dane postaci równolegle (z ograniczeniem), zamiast sekwencyjnych żądań w pętli
                     var charInfos = new Dictionary<ulong, Sden.Models.ICharacterInfo>();
-                    using (var gate = new SemaphoreSlim(5))
-                    {
-                        var fetches = cageList.Select(async card =>
-                        {
-                            await gate.WaitAsync();
-                            try
-                            {
-                                return (Character: card.Character, Info: await _shinden.GetCharacterInfoAsync(card.Character));
-                            }
-                            finally
-                            {
-                                gate.Release();
-                            }
-                        }).ToList();
-
-                        foreach (var fetched in await Task.WhenAll(fetches))
-                            if (fetched.Info != null) charInfos[fetched.Character] = fetched.Info;
-                    }
+                    var fetches = await BoundedParallel.SelectAsync(cageList, BoundedParallel.ShindenLookups,
+                        async card => (Character: card.Character, Info: await _shinden.GetCharacterInfoAsync(card.Character)));
+                    foreach (var fetched in fetches)
+                        if (fetched.Info != null) charInfos[fetched.Character] = fetched.Info;
 
                     foreach (var card in cageList)
                     {
@@ -1952,7 +1958,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 var objs = bUser.GameDeck.Wishes.Where(x => x.Type == type && ids.Any(c => c == x.ObjectId)).ToList();
                 if (objs.Count < 1)
                 {
@@ -1988,7 +1994,7 @@ namespace Sanakan.Modules
                 using (var db = new Database.DatabaseContext(Config))
                 {
                     string response = "";
-                    var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                    var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                     var objs = bUser.GameDeck.Wishes.Where(x => x.Type == type && ids.Any(c => c == x.ObjectId)).ToList();
                     if (objs.Count >= 1)
                     {
@@ -2015,9 +2021,10 @@ namespace Sanakan.Modules
 
                         case WishlistObjectType.Title:
                         {
-                            foreach (var obj in objl)
+                            // looked up together, the database is still used one entry at a time
+                            var titleInfos = await BoundedParallel.SelectAsync(objl, BoundedParallel.ShindenLookups, x => _shclient.Title.GetInfoAsync(x.ObjectId));
+                            foreach (var (obj, res1) in objl.Zip(titleInfos))
                             {
-                                var res1 = await _shclient.Title.GetInfoAsync(obj.ObjectId);
                                 if (!res1.IsSuccessStatusCode())
                                 {
                                     await SafeReplyAsync("", embed: TitleNotFound(res1.Code, obj.ObjectId).ToEmbedMessage(EMType.Error).Build());
@@ -2041,9 +2048,9 @@ namespace Sanakan.Modules
 
                         case WishlistObjectType.Character:
                         {
-                            foreach (var obj in objl)
+                            var characterInfos = await BoundedParallel.SelectAsync(objl, BoundedParallel.ShindenLookups, x => _shinden.GetCharacterInfoAsync(x.ObjectId));
+                            foreach (var (obj, charInfo) in objl.Zip(characterInfos))
                             {
-                                var charInfo = await _shinden.GetCharacterInfoAsync(obj.ObjectId);
                                 if (charInfo == null)
                                 {
                                     await SafeReplyAsync("", embed: CharacterNotFound(obj.ObjectId).ToEmbedMessage(EMType.Error).Build());
@@ -2095,7 +2102,7 @@ namespace Sanakan.Modules
             using (var db = new Database.DatabaseContext(Config))
             {
                 string response = "";
-                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (bUser.GameDeck.Wishes.Any(x => x.Type == type && x.ObjectId == id))
                 {
                     await SafeReplyAsync("", embed: "Już masz taki wpis na liście życzeń!".ToEmbedMessage(EMType.Error).Build());
@@ -2168,7 +2175,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (bUser.GameDeck.WishlistIsPrivate == view)
                 {
                     await db.ChangeWishlistCountsAsync(bUser.GameDeck.Wishes, view ? 1 : -1);
@@ -2217,7 +2224,7 @@ namespace Sanakan.Modules
             {
                 using (var db = new Database.DatabaseContext(Config))
                 {
-                    var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                    var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                     var removed = bUser.GameDeck.Wishes.Where(x => toRemove.Contains(x.Id)).ToList();
 
                     if (!bUser.GameDeck.WishlistIsPrivate)
@@ -2288,7 +2295,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetCachedFullUserAsync(user.Id);
+                var bUser = await db.GetWishlistOwnerAsync(user.Id);
                 var res = await _waifu.CheckWishlistAndSendToDMAsync(db, Context.User, bUser, showContentOnly: true, tldr: tldr);
 
                 await SafeReplyAsync("", embed: res.ToEmbedMessage($"{Context.User.Mention} ").Build());
@@ -2313,7 +2320,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetCachedFullUserAsync(user.Id);
+                var bUser = await db.GetWishlistOwnerAsync(user.Id);
                 var res = await _waifu.CheckWishlistAndSendToDMAsync(db, Context.User, bUser, !showFavs,
                     !showBlocked, !showNames, showShindenUrl, Context.Guild, false, 0, ignoreTitles, tldr, hideInactive);
 
@@ -2346,7 +2353,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetCachedFullUserAsync(user.Id);
+                var bUser = await db.GetWishlistOwnerAsync(user.Id);
                 ulong searchId = userf.Id == Context.Client.CurrentUser.Id ? 1 : userf.Id;
                 var res = await _waifu.CheckWishlistAndSendToDMAsync(db, Context.User, bUser, !showFavs,
                     !showBlocked, !showNames, showShindenUrl, Context.Guild, false, searchId, ignoreTitles, tldr, hideInactive);
@@ -2370,7 +2377,11 @@ namespace Sanakan.Modules
                     return;
                 }
 
-                var wishlists =  await db.GameDecks.AsQueryable().AsNoTracking().Where(x => !x.WishlistIsPrivate).Include(x => x.Wishes).Include(x => x.User).Where(x => x.Wishes.Any(c => c.Type == WishlistObjectType.Character && c.ObjectId == thisCards.Character)).ToListAsync();
+                // id order as before, when the wishes include made the query sort by deck; sorted here because SQLite cannot order by ulong
+                var wishlists = (await db.GameDecks.AsQueryable().AsNoTracking().Where(x => !x.WishlistIsPrivate).Include(x => x.User)
+                    .Where(x => x.Wishes.Any(c => c.Type == WishlistObjectType.Character && c.ObjectId == thisCards.Character)).ToListAsync()).OrderBy(x => x.Id).ToList();
+                var wCount = wishlists.Count;
+                var aCount = wishlists.Count(x => x.IsUserActive(_time.Now()));
                 if (hideInactive)
                 {
                     wishlists = wishlists.Where(x => x.IsUserActive(_time.Now())).ToList();
@@ -2391,10 +2402,6 @@ namespace Sanakan.Modules
                     {
                     using (var dbs = new Database.DatabaseContext(_config))
                     {
-                        var wish = await dbs.GameDecks.AsQueryable().Include(x => x.User).AsNoTracking().Where(x => !x.WishlistIsPrivate && x.Wishes.Any(c => c.Type == WishlistObjectType.Character && c.ObjectId == thisCards.Character)).ToListAsync();
-                        var aCount = wish.Count(x => x.IsUserActive(_time.Now()));
-                        var wCount = wish.Count;
-
                         _ = await dbs.CreateOrChangeWishlistCountByAsync(thisCards.Character, thisCards.Name, wCount, aCount, true);
                         await dbs.SaveChangesAsync();
                     }
@@ -2504,7 +2511,7 @@ namespace Sanakan.Modules
             int cost = 200;
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, wid);
                 var thisCard = bUser.GameDeck.Cards.FirstOrDefault(x => x.Id == wid);
 
                 if (thisCard == null)
@@ -2555,7 +2562,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (count < 1)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} obecny limit kart to: {bUser.GameDeck.MaxNumberOfCards}.".ToEmbedMessage(EMType.Info).Build());
@@ -2595,7 +2602,7 @@ namespace Sanakan.Modules
             var tcCost = 200;
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (botuser.TcCnt < tcCost)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie posiadasz wystarczającej liczby TC!".ToEmbedMessage(EMType.Error).Build());
@@ -2624,7 +2631,7 @@ namespace Sanakan.Modules
         public async Task ChangeWaifuSiteForegroundAsync([Summary("bezpośredni adres do obrazka")] string imgUrl)
         {
             var tcCost = 500;
-            var imageCheck = await _img.CheckImageUrlAsync(imgUrl);
+            var imageCheck = await _img.CheckSiteImageUrlAsync(imgUrl);
             if (imageCheck.IsError())
             {
                 await SafeReplyAsync("", embed: ExecutionResult.From(imageCheck).ToEmbedMessage($"{Context.User.Mention} ").Build());
@@ -2633,7 +2640,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (string.IsNullOrEmpty(botuser.GameDeck.ForegroundImageUrl))
                 {
                     if (botuser.TcCnt < tcCost)
@@ -2660,7 +2667,7 @@ namespace Sanakan.Modules
         public async Task ChangeWaifuSiteBackgroundAsync([Summary("bezpośredni adres do obrazka")] string imgUrl)
         {
             var tcCost = 2000;
-            var imageCheck = await _img.CheckImageUrlAsync(imgUrl);
+            var imageCheck = await _img.CheckSiteImageUrlAsync(imgUrl);
             if (imageCheck.IsError())
             {
                 await SafeReplyAsync("", embed: ExecutionResult.From(imageCheck).ToEmbedMessage($"{Context.User.Mention} ").Build());
@@ -2669,7 +2676,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (string.IsNullOrEmpty(botuser.GameDeck.BackgroundImageUrl))
                 {
                     if (botuser.TcCnt < tcCost)
@@ -2697,7 +2704,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (position > 100)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} podano niepoprawną wartość!".ToEmbedMessage(EMType.Error).Build());
@@ -2720,7 +2727,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (position > 100)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} podano niepoprawną wartość!".ToEmbedMessage(EMType.Error).Build());
@@ -2743,7 +2750,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (action == bUser.GameDeck.EndOfExpeditionAction)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} obecnie jest już ustawiona taka akcja.".ToEmbedMessage(EMType.Error).Build());
@@ -2775,7 +2782,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (string.IsNullOrEmpty(ids) || !ids.Split(" ").All(x => x.All(c => char.IsDigit(c))))
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie wykryto odpowiedniego sortowania.".ToEmbedMessage(EMType.Error).Build());
@@ -2801,7 +2808,7 @@ namespace Sanakan.Modules
             long cost = UserExtension.CalculatePriceOfIncGallery(count);
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (count < 1)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} obecny limit to: {bUser.GameDeck.CardsInGallery}.".ToEmbedMessage(EMType.Info).Build());
@@ -2847,7 +2854,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateForLotteryAsync(Context.User.Id, _time);
                 var ticket = bUser.GameDeck.Items.FirstOrDefault(x => x.Type == ItemType.LotteryTicket);
                 if (ticket == null)
                 {
@@ -2924,7 +2931,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time);
                 var dt = bUser.TimeStatuses.FirstOrDefault(x => x.Type == StatusType.Tinkering);
                 if (dt == null)
                 {
@@ -2961,7 +2968,7 @@ namespace Sanakan.Modules
                     return;
                 }
 
-                if (bUser.GameDeck.Cards.Count + count > bUser.GameDeck.MaxNumberOfCards)
+                if (await db.CountCardsAsync(bUser.Id) + count > bUser.GameDeck.MaxNumberOfCards)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie masz miejsca na tyle kart!".ToEmbedMessage(EMType.Error).Build());
                     return;
@@ -2975,7 +2982,8 @@ namespace Sanakan.Modules
 
                 var totalCards = new List<Card>();
                 var charactersOnWishlist = new List<string>();
-                var allWWCnt = await db.WishlistCountData.AsQueryable().AsNoTracking().ToListAsync();
+                // counts as stored before this command; the loop changes them only in memory until SaveChanges
+                var wishlistCounts = new Dictionary<ulong, Database.Models.Analytics.WishlistCount>();
                 for (int i = 0; i < count; i++)
                 {
                     var character = await _waifu.GetRandomCharacterAsync(bUser.PoolType);
@@ -2994,11 +3002,16 @@ namespace Sanakan.Modules
                     totalCards.Add(card);
                     bUser.Stats.CreatedCardsFromItems++;
 
+                    await db.LoadCharacterWishAsync(bUser.GameDeck, card.Character);
                     bool isOnUserWishlist = await bUser.GameDeck.RemoveCharacterFromWishListAsync(card.Character, db);
                     if (isOnUserWishlist)
                         charactersOnWishlist.Add(card.Name);
 
-                    var thisCardWishlist = allWWCnt.FirstOrDefault(x => x.Id == card.Character);
+                    if (!wishlistCounts.TryGetValue(card.Character, out var thisCardWishlist))
+                    {
+                        thisCardWishlist = await db.WishlistCountData.AsQueryable().AsNoTracking().FirstOrDefaultAsync(x => x.Id == card.Character);
+                        wishlistCounts[card.Character] = thisCardWishlist;
+                    }
                     var wishlistsCnt = thisCardWishlist?.Count ?? 0;
                     var awishlistsCnt = thisCardWishlist?.ACount ?? 0;
                     if (destroyCards > 0)
@@ -3006,6 +3019,7 @@ namespace Sanakan.Modules
                         if (wishlistsCnt < destroyCards && !isOnUserWishlist)
                         {
                             card.DestroyOrRelease(bUser, changeToRelease);
+                            GameTelemetry.CountDiscardedNewCard(db, card, bUser.Id);
                             continue;
                         }
                     }
@@ -3077,7 +3091,7 @@ namespace Sanakan.Modules
             var itemRecipe = _waifu.GetItemRecipe(recipe);
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 foreach (var currency in itemRecipe.RequiredPayments)
                 {
                     if (!bUser.Pay(currency, count))
@@ -3130,7 +3144,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var user = await db.GetUserOrCreateAsync(Context.User.Id);
+                var user = await db.GetUserOrCreateLightAsync(Context.User.Id, _time);
                 user.GameDeck.TagsOrder = order;
                 await db.SaveChangesAsync();
 
@@ -3180,7 +3194,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var buser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var buser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 if (buser.GameDeck.MaxNumberOfTags <= buser.GameDeck.Tags.Count)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie możesz utworzyć już więcej oznaczeń, skasuj jakieś lub zwiększ ich limit.".ToEmbedMessage(EMType.Error).Build());
@@ -3228,7 +3242,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var buser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var buser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 var thisTag = buser.GameDeck.Tags.FirstOrDefault(x => x.Name.Equals(oldTag, StringComparison.CurrentCultureIgnoreCase));
                 if (thisTag is null)
                 {
@@ -3484,7 +3498,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
 
                 bUser.GameDeck.ExchangeConditions = condition;
 
@@ -3521,7 +3535,7 @@ namespace Sanakan.Modules
                     return;
                 }
 
-                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
                 var thisCard = db.Cards.AsQueryable().FirstOrDefault(x => x.Id == wid);
 
                 if (thisCard == null || thisCard.GameDeckId != Context.User.Id)
@@ -3564,6 +3578,41 @@ namespace Sanakan.Modules
                 var message = thisCard.Active ? "aktywował: " : "dezaktywował: ";
                 var power = $"**Moc talii**: {bUser.GameDeck.DeckPower:F}";
                 await SafeReplyAsync("", embed: $"{Context.User.Mention} {message}{thisCard.GetString(false, false, true)}\n\n{power}".ToEmbedMessage(EMType.Success).Build());
+            }
+        }
+
+        [Command("linia")]
+        [Alias("line")]
+        [Summary("ustawia linię karty w pojedynkach: przód (celem dwa razy częściej, bez trafień krytycznych), tył albo auto")]
+        [Remarks("1 przód"), RequireWaifuCommandChannel]
+        public async Task SetCardLineAsync([Summary("WID")] ulong wid, [Summary("przód, tył albo auto")] string line)
+        {
+            if (!DeckLines.TryParse(line, out var newLine))
+            {
+                await SafeReplyAsync("", embed: $"{Context.User.Mention} nie rozpoznano linii, dostępne: `przód`, `tył`, `auto`.".ToEmbedMessage(EMType.Error).Build());
+                return;
+            }
+
+            using (var db = new Database.DatabaseContext(Config))
+            {
+                var thisCard = await db.Cards.AsQueryable().FirstOrDefaultAsync(x => x.Id == wid && x.GameDeckId == Context.User.Id);
+                if (thisCard == null)
+                {
+                    await SafeReplyAsync("", embed: $"{Context.User.Mention} nie odnaleziono karty.".ToEmbedMessage(EMType.Error).Build());
+                    return;
+                }
+
+                thisCard.Line = newLine;
+                await db.SaveChangesAsync();
+                QueryCache.ExpireTag(new string[] { CacheTags.User(Context.User.Id) });
+
+                var active = await db.Cards.AsQueryable().AsNoTracking().Where(x => x.Active && x.GameDeckId == Context.User.Id).ToListAsync();
+                var front = DeckLines.GetFrontCards(active);
+                var where = !thisCard.Active ? "Karta nie jest w talii, ustawienie zadziała po jej aktywowaniu."
+                    : front.Contains(thisCard.Id) ? "W walce stoi z przodu." : "W walce stoi z tyłu.";
+                var frontNames = string.Join(", ", active.Where(x => front.Contains(x.Id)).Select(x => x.Name));
+                await SafeReplyAsync("", embed: $"{Context.User.Mention} ustawił linię karty {thisCard.GetString(false, false, true)}: **{newLine.Name()}**.\n{where}\n\n**Z przodu**: {(frontNames.Length > 0 ? frontNames : "nikt")} (najwyżej {DeckLines.MaxFrontCards} karty i połowa talii)"
+                    .ToEmbedMessage(EMType.Success).Build());
             }
         }
 
@@ -3622,7 +3671,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var user = await db.GetCachedFullUserAsync(Context.User.Id);
+                var user = await db.GetCachedNoGameDeckUserAsync(Context.User.Id);
                 if (user == null)
                 {
                     await SafeReplyAsync("", embed: "Nie posiadasz profilu bota!".ToEmbedMessage(EMType.Error).Build());
@@ -3688,7 +3737,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var user = await db.GetCachedFullUserAsync(Context.User.Id);
+                var user = await db.GetWishlistOwnerAsync(Context.User.Id);
                 if (user is null)
                 {
                     await SafeReplyAsync("", embed: $"Nie udało się pobrać danych użytkownika.".ToEmbedMessage(EMType.Error).Build());
@@ -3701,11 +3750,8 @@ namespace Sanakan.Modules
                     characterIds.RemoveAll(x => charsFromWl.Any(c => c == x));
                 }
 
-                if (!user.GameDeck.Cards.IsNullOrEmpty())
-                {
-                    var userOwnedCharacters = user.GameDeck.Cards.Select(x => x.Character).Distinct().ToList();
-                    characterIds.RemoveAll(x => userOwnedCharacters.Any(c => c == x));
-                }
+                var userOwnedCharacters = await db.GetOwnedCharactersAsync(user.Id);
+                characterIds.RemoveAll(x => x.HasValue && userOwnedCharacters.Contains(x.Value));
 
                 if (characterIds.IsNullOrEmpty())
                 {
@@ -3744,18 +3790,15 @@ namespace Sanakan.Modules
             {
                 if (hiddeOwned)
                 {
-                    var user = await db.GetCachedFullUserAsync(Context.User.Id);
+                    var user = await db.GetCachedNoGameDeckUserAsync(Context.User.Id);
                     if (user is null)
                     {
                         await SafeReplyAsync("", embed: $"Nie udało się pobrać danych użytkownika.".ToEmbedMessage(EMType.Error).Build());
                         return;
                     }
 
-                    if (!user.GameDeck.Cards.IsNullOrEmpty())
-                    {
-                        var userOwnedCharacters = user.GameDeck.Cards.Select(x => x.Character).Distinct().ToList();
-                        characterIds.RemoveAll(x => userOwnedCharacters.Any(c => c == x));
-                    }
+                    var userOwnedCharacters = await db.GetOwnedCharactersAsync(user.Id);
+                    characterIds.RemoveAll(x => x.HasValue && userOwnedCharacters.Contains(x.Value));
                 }
 
                 var cards = await db.Cards.AsQueryable().Include(x => x.Tags).Include(x => x.GameDeck).ThenInclude(x => x.User).AsSplitQuery().Where(x => characterIds.Contains(x.Character)).AsNoTracking().FromCacheAsync(db, $"characters-cards-{string.Join(",", characterIds.OrderBy(x => x))}", new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(1) }, characterIds.Where(x => x.HasValue).Select(x => CacheTags.Character(x.Value)).Distinct().ToArray());
@@ -3805,8 +3848,8 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var duser1 = await db.GetCachedFullUserAsync(user1.Id);
-                var duser2 = await db.GetCachedFullUserAsync(user2.Id);
+                var duser1 = await db.GetUserWithDeckAsync(user1.Id);
+                var duser2 = await db.GetUserWithDeckAsync(user2.Id);
                 if (duser1 == null || duser2 == null)
                 {
                     await SafeReplyAsync("", embed: "Jeden z graczy nie posiada profilu!".ToEmbedMessage(EMType.Error).Build());
@@ -3938,8 +3981,9 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botUser = await db.GetCachedFullUserAsync(Context.User.Id);
-                var cardsOnExpedition = botUser.GameDeck.Cards.Where(x => x.Expedition != CardExpedition.None).ToList();
+                var botUser = await db.GetUserWithDeckAsync(Context.User.Id);
+                var cardsOnExpedition = botUser == null ? new List<Card>() : await db.Cards.AsQueryable().AsNoTracking()
+                    .Where(x => x.GameDeckId == botUser.Id && x.Expedition != CardExpedition.None).ToListAsync();
 
                 if (cardsOnExpedition.Count < 1)
                 {
@@ -3966,7 +4010,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var botUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, wid);
                 var thisCard = botUser.GameDeck.Cards.FirstOrDefault(x => x.Id == wid);
                 if (thisCard == null)
                 {
@@ -3997,7 +4041,7 @@ namespace Sanakan.Modules
                     action = addMsg ? $"\n\n{trashTag.Icon} Wykonano akcję: **{botUser.GameDeck.EndOfExpeditionAction.ToName()}** na karcie powracającej z wyprawy.\nWieść o twoim okrucieństwie się rozeszła."
                         : $"\n\n{trashTag.Icon} Wykonano akcję: **{botUser.GameDeck.EndOfExpeditionAction.ToName()}** na karcie powracającej z wyprawy.";
 
-                    _waifu.DeleteCardImageIfExist(thisCard);
+                    _waifu.DeleteCardImageIfExist(thisCard, false);
                     botUser.GameDeck.Cards.Remove(thisCard);
                 }
 
@@ -4041,7 +4085,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var botUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, wids);
                 var cardsSelected = botUser.GameDeck.Cards.Where(x => wids.Any(c => c == x.Id)).ToList();
                 if (cardsSelected.Count < 1)
                 {
@@ -4049,7 +4093,7 @@ namespace Sanakan.Modules
                     return;
                 }
 
-                var cardsOnExp = botUser.GameDeck.Cards.Count(x => x.Expedition != CardExpedition.None);
+                var cardsOnExp = await db.CountCardsOnExpeditionAsync(botUser.Id);
                 if (cardsOnExp + cardsSelected.Count > botUser.GameDeck.LimitOfCardsOnExpedition())
                 {
                     var limit = botUser.GameDeck.LimitOfCardsOnExpedition();
@@ -4225,7 +4269,7 @@ namespace Sanakan.Modules
         public async Task MakeADuelAsync()
         {
             using var db = CreateDuelDatabaseContext();
-            var duser = await db.GetUserOrCreateSimpleAsync(Context.User.Id);
+            var duser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
             duser.GameDeck.Cards = await db.Entry(duser.GameDeck).Collection(x => x.Cards).Query().Where(x => x.Active).ToListAsync();
             if (!await PrepareDuelAsync(duser)) return;
 
@@ -4238,7 +4282,7 @@ namespace Sanakan.Modules
 
             var pvpPlayersInRange = duser.GameDeck.GetPvpOpponentCandidates(allPvpPlayers);
 
-            foreach (var candidate in pvpPlayersInRange.Shuffle())
+            foreach (var candidate in pvpPlayersInRange.RandomOrder())
             {
                 if (!await db.Cards.AsQueryable().AnyAsync(x => x.GameDeckId == candidate.UserId && x.Active))
                     continue;
@@ -4252,6 +4296,63 @@ namespace Sanakan.Modules
             }
 
             await SafeReplyAsync("", embed: $"{Context.User.Mention} nie udało się znaleźć przeciwnika, spróbuj później.".ToEmbedMessage(EMType.Error).Build());
+        }
+
+        [Command("rewanż")]
+        [Alias("rewanz", "revenge")]
+        [Summary("pokazuje graczy, którzy dziś cię pokonali; raz dziennie możesz zaatakować jednego z nich ponad dzienny limit pojedynków, a wynik liczy się jak w zwykłym pojedynku")]
+        [Remarks("1"), RequireWaifuDuelChannel]
+        public async Task RevengeAsync([Summary("numer gracza z listy")] int number = 0)
+        {
+            using var db = CreateDuelDatabaseContext();
+            var today = _time.Now().Date;
+            var defeats = await db.PvpDefeats.AsQueryable().AsNoTracking().Where(x => x.UserId == Context.User.Id && x.Date >= today).OrderBy(x => x.Date).ToListAsync();
+            var attackers = defeats.GroupBy(x => x.AttackerId).Select(g => (Id: g.Key, Wins: g.Count(), Avenged: g.Any(x => x.Avenged))).ToList();
+            var used = defeats.Any(x => x.Avenged);
+
+            if (number <= 0)
+            {
+                if (attackers.Count == 0)
+                {
+                    await SafeReplyAsync("", embed: $"{Context.User.Mention} nikt cię dziś nie pokonał.".ToEmbedMessage(EMType.Info).Build());
+                    return;
+                }
+
+                var lines = new List<string>();
+                for (int i = 0; i < attackers.Count; i++)
+                {
+                    var user = await GetDuelOpponentAsync(attackers[i].Id);
+                    lines.Add($"**[{i + 1}]** {user?.Mention ?? $"gracz {attackers[i].Id}"} · wygrane z tobą: {attackers[i].Wins}{(attackers[i].Avenged ? " · rewanż wzięty" : "")}");
+                }
+                var footer = used ? "Dzisiejszy rewanż został już wykorzystany." : $"Rewanż: `rewanż numer`, raz dziennie, ponad dzienny limit {UserExtension.MAX_PVP_DAILY_GAMES} pojedynków.";
+                await SafeReplyAsync("", embed: $"{Context.User.Mention} dziś pokonali cię:\n\n{string.Join("\n", lines)}\n\n{footer}".TrimToLength().ToEmbedMessage(EMType.Info).Build());
+                return;
+            }
+
+            if (used)
+            {
+                await SafeReplyAsync("", embed: $"{Context.User.Mention} dzisiejszy rewanż został już wykorzystany.".ToEmbedMessage(EMType.Error).Build());
+                return;
+            }
+
+            if (number > attackers.Count)
+            {
+                await SafeReplyAsync("", embed: $"{Context.User.Mention} nie ma takiego gracza na liście, sprawdź ją poleceniem `rewanż`.".ToEmbedMessage(EMType.Error).Build());
+                return;
+            }
+
+            var duser = await db.GetUserOrCreateSimpleAsync(Context.User.Id, _time);
+            duser.GameDeck.Cards = await db.Entry(duser.GameDeck).Collection(x => x.Cards).Query().Where(x => x.Active).ToListAsync();
+            if (!await PrepareDuelAsync(duser, revenge: true)) return;
+
+            var enemy = await GetDuelOpponentAsync(attackers[number - 1].Id);
+            if (enemy == null)
+            {
+                await SafeReplyAsync("", embed: $"{Context.User.Mention} nie udało się znaleźć tego gracza, spróbuj później.".ToEmbedMessage(EMType.Error).Build());
+                return;
+            }
+
+            await QueueDuelAsync(enemy, true);
         }
 
         protected virtual Database.DatabaseContext CreateDuelDatabaseContext() => new Database.DatabaseContext(Config);
@@ -4269,7 +4370,8 @@ namespace Sanakan.Modules
             }
         }
 
-        private async Task<bool> PrepareDuelAsync(User duser)
+        // the daily revenge is a duel on top of the daily limit
+        private async Task<bool> PrepareDuelAsync(User duser, bool revenge = false)
         {
             if (duser.GameDeck.NeedToSetDeckAgain())
             {
@@ -4297,41 +4399,57 @@ namespace Sanakan.Modules
                 duser.GameDeck.PVPDailyGamesPlayed = 0;
             }
 
-            if (duser.GameDeck.ReachedDailyMaxPVPCount())
+            if (!revenge && duser.GameDeck.ReachedDailyMaxPVPCount())
             {
                 await SafeReplyAsync("", embed: $"{Context.User.Mention} rozegrano już wszystkie {UserExtension.MAX_PVP_DAILY_GAMES} dzisiejszych pojedynków. Kolejne będą dostępne {(pvpDailyMax.EndsAt.TimeOfDay == TimeSpan.Zero ? "o północy, " : "")}{pvpDailyMax.EndsAt.ToRemTime()}."
                     .ToEmbedMessage(EMType.Error).Build());
                 return false;
             }
-
-            if ((_time.Now() - duser.GameDeck.PVPSeasonBeginDate.AddMonths(1)).TotalSeconds > 1)
-            {
-                duser.GameDeck.PVPSeasonBeginDate = new DateTime(_time.Now().Year, _time.Now().Month, 1);
-                duser.GameDeck.SeasonalPVPRank = 0;
-            }
             return true;
         }
 
-        private async Task QueueDuelAsync(IUser enemy)
+        private async Task QueueDuelAsync(IUser enemy, bool revenge = false)
         {
-            var duel = new Executable("pvp duel", () => ExecuteDuelAsync(enemy), Context.User.Id);
+            var duel = new Executable(revenge ? "pvp revenge" : "pvp duel", () => ExecuteDuelAsync(enemy, revenge), Context.User.Id);
             duel.AddOwner(enemy.Id);
             if (!await _executor.TryAdd(duel, TimeSpan.FromSeconds(1)))
                 await SafeReplyAsync("", embed: $"{Context.User.Mention} kolejka pojedynków jest pełna, spróbuj później.".ToEmbedMessage(EMType.Error).Build());
         }
 
-        private async Task ExecuteDuelAsync(IUser euser)
+        private async Task ExecuteDuelAsync(IUser euser, bool revenge = false)
         {
             using (var db = CreateDuelDatabaseContext())
             {
-                var duser = await db.GetUserOrCreateAsync(Context.User.Id);
-                if (!await PrepareDuelAsync(duser)) return;
+                var duser = await db.GetUserOrCreateWithActiveCardsAsync(Context.User.Id, _time);
+                if (!await PrepareDuelAsync(duser, revenge)) return;
 
-                var denemy = await db.GetUserOrCreateAsync(euser.Id);
+                var denemy = await db.GetUserOrCreateWithActiveCardsAsync(euser.Id, _time);
                 if (!denemy.GameDeck.Cards.Any(x => x.Active))
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie udało się znaleźć przeciwnika, spróbuj później.".ToEmbedMessage(EMType.Error).Build());
                     return;
+                }
+
+                var today = _time.Now().Date;
+                if (revenge)
+                {
+                    // checked again in the queue, so two revenges sent at once cannot both pass
+                    var defeats = await db.PvpDefeats.AsQueryable().Where(x => x.UserId == duser.Id && x.Date >= today).ToListAsync();
+                    if (defeats.Any(x => x.Avenged) || !defeats.Any(x => x.AttackerId == denemy.Id))
+                    {
+                        await SafeReplyAsync("", embed: $"{Context.User.Mention} nie możesz już wziąć rewanżu na tym graczu.".ToEmbedMessage(EMType.Error).Build());
+                        return;
+                    }
+                    foreach (var defeat in defeats.Where(x => x.AttackerId == denemy.Id))
+                        defeat.Avenged = true;
+                }
+
+                var seasonRewards = new List<string>();
+                foreach (var (player, user) in new[] { (duser, Context.User), (denemy, euser) })
+                {
+                    var reward = player.GameDeck.StartCurrentPvpSeason(_time.Now());
+                    if (reward > 0)
+                        seasonRewards.Add($"🏆 {user.Mention} dostaje **{reward} PC** za rangę w poprzednim sezonie.");
                 }
 
                 var players = new List<PlayerInfo>
@@ -4359,8 +4477,10 @@ namespace Sanakan.Modules
                 else if (fight.Winner.User.Id == duser.Id)
                     res = FightResult.Win;
 
-                duser.GameDeck.PvPStats.Add(new CardPvPStats
+                // the fight history is not loaded, the new entry is added on its own
+                db.Add(new CardPvPStats
                 {
+                    GameDeckId = duser.GameDeck.Id,
                     Type = FightType.NewVersus,
                     Result = res
                 });
@@ -4374,8 +4494,37 @@ namespace Sanakan.Modules
                 mission.Count(_time.Now());
 
                 denemy.GameDeck.RecalculateDeck();
-                var info = duser.GameDeck.CalculatePVPParams(denemy.GameDeck, res);
+                var duel = new DuelResult
+                {
+                    Outcome = res switch { FightResult.Win => DuelOutcome.AttackerWon, FightResult.Draw => DuelOutcome.Draw, _ => DuelOutcome.DefenderWon },
+                    AttackerWinChance = duser.GameDeck.GetPvpWinChance(denemy.GameDeck),
+                    AttackerPower = duser.GameDeck.DeckPower,
+                    DefenderPower = denemy.GameDeck.DeckPower,
+                    AttackerRank = duser.GameDeck.GlobalPVPRank,
+                    DefenderRank = denemy.GameDeck.GlobalPVPRank,
+                    AttackerMmr = duser.GameDeck.MatachMakingRatio,
+                    DefenderMmr = denemy.GameDeck.MatachMakingRatio,
+                    AttackerCards = GameTelemetry.Rarities(players[0].Cards),
+                    DefenderCards = GameTelemetry.Rarities(players[1].Cards),
+                    AttackerDeres = GameTelemetry.Deres(players[0].Cards),
+                    DefenderDeres = GameTelemetry.Deres(players[1].Cards),
+                    Rounds = fight.Rounds?.Count ?? 0,
+                };
+                var info = duser.GameDeck.CalculatePVPParams(denemy.GameDeck, res, countsTowardDailyLimit: !revenge);
+                if (res == FightResult.Lose)
+                {
+                    var defence = denemy.PayForWonDefence(_time.Now());
+                    info += defence > 0 ? $" · obrońca **+{defence}** PC" : " · obrońca ma już dzienny limit PC za obronę";
+                }
+                if (seasonRewards.Count > 0)
+                    info += "\n" + string.Join("\n", seasonRewards);
+                if (res == FightResult.Win)
+                {
+                    await db.PvpDefeats.AsQueryable().Where(x => x.UserId == denemy.Id && x.Date < today).ExecuteDeleteAsync();
+                    db.PvpDefeats.Add(new PvpDefeat { UserId = denemy.Id, AttackerId = duser.Id, Date = _time.Now() });
+                }
                 await db.SaveChangesAsync();
+                GameTelemetry.Default.Duel(duel, duser.Id, denemy.Id);
                 var trash = await GetFightTrashChannelAsync(db);
 
                 _ = Task.Run(async () =>
@@ -4383,7 +4532,7 @@ namespace Sanakan.Modules
                     try
                     {
                         string wStr = fight.Winner == null ? "Remis!" : $"Zwycięża {fight.Winner.User.Mention}!";
-                        await SendDuelResultAsync(trash, $"⚔️ **Pojedynek**:\n{Context.User.Mention} vs. {euser.Mention}\n\n{Moderator.JoinWithinLimit(deathLog.Split('\n'), 2000, "\n")}\n{wStr}\n{info}",
+                        await SendDuelResultAsync(trash, $"⚔️ **{(revenge ? "Rewanż" : "Pojedynek")}**:\n{Context.User.Mention} vs. {euser.Mention}\n\n{Moderator.JoinWithinLimit(deathLog.Split('\n'), 2000, "\n")}\n{wStr}\n{info}",
                             EMType.Bot, fight, players);
                     }
                     catch (Exception ex)
@@ -4405,7 +4554,10 @@ namespace Sanakan.Modules
             var tcCost = 1000;
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var botuser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, wid);
+                var premium = botuser.GameDeck.PremiumWaifu;
+                var waifuCharacter = botuser.GameDeck.Waifu;
+                await db.LoadCardsAsync(botuser.GameDeck, x => x.Id == premium || (waifuCharacter != 0 && x.Character == waifuCharacter));
                 if (botuser.TcCnt < tcCost)
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie posiadasz wystarczającej liczby TC!".ToEmbedMessage(EMType.Error).Build());
@@ -4456,7 +4608,10 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, wid);
+                var waifuCharacter = bUser.GameDeck.Waifu;
+                if (waifuCharacter != 0)
+                    await db.LoadCardsAsync(bUser.GameDeck, x => x.Character == waifuCharacter);
                 if (wid == 0)
                 {
                     if (bUser.GameDeck.Waifu != 0)
@@ -4527,7 +4682,7 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(Context.User.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(Context.User.Id, _time, wid);
                 if (!bUser.GameDeck.CanCreateDemon() && !bUser.GameDeck.CanCreateAngel())
                 {
                     await SafeReplyAsync("", embed: $"{Context.User.Mention} nie jesteś ani zły, ani dobry - po prostu nijaki.".ToEmbedMessage(EMType.Error).Build());
@@ -4663,12 +4818,13 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetCachedFullUserAsync(user.Id);
+                var bUser = await db.GetUserWithWaifuCardsAsync(user.Id);
                 if (bUser == null)
                 {
                     await SafeReplyAsync("", embed: "Ta osoba nie ma profilu bota.".ToEmbedMessage(EMType.Error).Build());
                     return;
                 }
+                var cardCount = await db.CountCardsAsync(bUser.Id);
 
                 var seasonString = "----";
                 if (bUser.GameDeck.IsPVPSeasonalRankActive(_time.Now()))
@@ -4681,7 +4837,7 @@ namespace Sanakan.Modules
                     Author = new EmbedAuthorBuilder().WithUser(user),
                     Description = $"*{bUser.GameDeck.GetUserNameStatus()}*\n\n"
                         + $"**Skrzynia({(int)bUser.GameDeck.ExpContainer.Level})**: {bUser.GameDeck.ExpContainer.ExpCount:F}\n"
-                        + $"**CT**: {bUser.GameDeck.CTCnt}\n**Karma**: {bUser.GameDeck.Karma:F}\n\n**Posiadane karty**: {bUser.GameDeck.Cards.Count}\n"
+                        + $"**CT**: {bUser.GameDeck.CTCnt}\n**Karma**: {bUser.GameDeck.Karma:F}\n\n**Posiadane karty**: {cardCount}\n"
                         + $"**GR**: {globalString}\n**SR**: {seasonString}"
                 };
 
@@ -4698,25 +4854,55 @@ namespace Sanakan.Modules
             }
         }
 
+        // what the card game profile shows about the collection and the fights, counted in memory or by the database
+        public sealed record CardGameSummary(int Total, IReadOnlyDictionary<Rarity, int> Rarities, IReadOnlyDictionary<Quality, int> UltimateQualities,
+            long Restarts, long Played, long Won)
+        {
+            public int Ultimate => UltimateQualities.Values.Sum();
+
+            public static CardGameSummary From(GameDeck deck) => new CardGameSummary(deck.Cards.Count,
+                deck.Cards.GroupBy(x => x.Rarity).ToDictionary(x => x.Key, x => x.Count()),
+                deck.Cards.Where(x => x.FromFigure).GroupBy(x => x.Quality).ToDictionary(x => x.Key, x => x.Count()),
+                deck.Cards.Sum(x => (long)x.RestartCnt),
+                deck.PvPStats?.Count(x => x.Type == FightType.NewVersus) ?? 0,
+                deck.PvPStats?.Count(x => x.Result == FightResult.Win && x.Type == FightType.NewVersus) ?? 0);
+
+            public static async Task<CardGameSummary> LoadAsync(Database.DatabaseContext db, ulong deckId)
+            {
+                var groups = await db.Cards.AsQueryable().Where(x => x.GameDeckId == deckId)
+                    .GroupBy(x => new { x.Rarity, x.FromFigure, x.Quality })
+                    .Select(x => new { x.Key.Rarity, x.Key.FromFigure, x.Key.Quality, Count = x.Count(), Restarts = x.Sum(c => (long)c.RestartCnt) }).ToListAsync();
+                var fights = await db.CardPvPStats.AsQueryable().Where(x => x.GameDeckId == deckId && x.Type == FightType.NewVersus)
+                    .GroupBy(x => x.Result).Select(x => new { x.Key, Count = x.LongCount() }).ToListAsync();
+
+                return new CardGameSummary(groups.Sum(x => x.Count),
+                    groups.GroupBy(x => x.Rarity).ToDictionary(x => x.Key, x => x.Sum(g => g.Count)),
+                    groups.Where(x => x.FromFigure).GroupBy(x => x.Quality).ToDictionary(x => x.Key, x => x.Sum(g => g.Count)),
+                    groups.Sum(x => x.Restarts), fights.Sum(x => x.Count), fights.Where(x => x.Key == FightResult.Win).Sum(x => x.Count));
+            }
+        }
+
+        public static EmbedBuilder BuildCardGameProfile(User bUser, DateTime now) => BuildCardGameProfile(bUser, CardGameSummary.From(bUser.GameDeck), now);
+
         // the classic look, with every count that is zero left out
-        public static EmbedBuilder BuildCardGameProfile(User bUser, DateTime now)
+        public static EmbedBuilder BuildCardGameProfile(User bUser, CardGameSummary summary, DateTime now)
         {
             var deck = bUser.GameDeck;
             var stats = bUser.Stats;
-            var ultimate = deck.Cards.Count(x => x.FromFigure);
+            var ultimate = summary.Ultimate;
 
             static string Line(string label, long value) => value == 0 ? null : $"**{label}**: {value}";
             static string Block(params string[] lines) => string.Join("\n", lines.Where(x => !string.IsNullOrEmpty(x)));
 
             var rarities = new[] { Rarity.SSS, Rarity.SS, Rarity.S, Rarity.A, Rarity.B, Rarity.C, Rarity.D, Rarity.E }
-                .Select(r => (Name: r.ToString(), Count: deck.Cards.Count(x => x.Rarity == r) - (r == Rarity.SSS ? ultimate : 0)))
+                .Select(r => (Name: r.ToString(), Count: summary.Rarities.GetValueOrDefault(r) - (r == Rarity.SSS ? ultimate : 0)))
                 .Where(x => x.Count > 0).Select(x => $"**{x.Name}**: {x.Count}");
 
-            var qualities = deck.Cards.Where(x => x.FromFigure).GroupBy(x => x.Quality).OrderBy(x => x.Key)
-                .Select(x => $"**{(string.IsNullOrEmpty(x.Key.ToName()) ? x.Key.ToString() : x.Key.ToName())}**: {x.Count()}");
+            var qualities = summary.UltimateQualities.OrderBy(x => x.Key)
+                .Select(x => $"**{(string.IsNullOrEmpty(x.Key.ToName()) ? x.Key.ToString() : x.Key.ToName())}**: {x.Value}");
 
-            var played = deck.PvPStats?.Count(x => x.Type == FightType.NewVersus) ?? 0;
-            var won = deck.PvPStats?.Count(x => x.Result == FightResult.Win && x.Type == FightType.NewVersus) ?? 0;
+            var played = summary.Played;
+            var won = summary.Won;
             var season = deck.IsPVPSeasonalRankActive(now) ? $"{deck.GetRankName()} ({deck.SeasonalPVPRank})" : "----";
 
             var blocks = new[]
@@ -4725,9 +4911,9 @@ namespace Sanakan.Modules
                 Block($"**Skrzynia({(int)deck.ExpContainer.Level})**: {deck.ExpContainer.ExpCount:F}",
                     Line("Uwolnione", stats.ReleasedCards), Line("Zniszczone", stats.DestroyedCards), Line("Poświęcone", stats.SacraficeCards),
                     Line("Ulepszone", stats.UpgaredCards), Line("Wyzwolone", stats.UnleashedCards)),
-                Line("Restartów na kartach", deck.Cards.Sum(x => x.RestartCnt)),
+                Line("Restartów na kartach", summary.Restarts),
                 $"**CT**: {deck.CTCnt}\n**Karma**: {deck.Karma:F}",
-                Block($"**Posiadane karty**: {deck.Cards.Count}", string.Join(" ", rarities),
+                Block($"**Posiadane karty**: {summary.Total}", string.Join(" ", rarities),
                     ultimate > 0 ? $"**[{ultimate}]** {string.Join(" ", qualities)}" : null),
                 Block(played > 0 ? $"**PVP** Rozegrane: {played} Wygrane: {won}" : null,
                     $"**GR**: {deck.GetGlobalRankName()} ({deck.GlobalPVPRank})", $"**SR**: {season}"),
@@ -4751,14 +4937,14 @@ namespace Sanakan.Modules
 
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetCachedFullUserAsync(user.Id);
+                var bUser = await db.GetUserWithWaifuCardsAsync(user.Id);
                 if (bUser == null)
                 {
                     await SafeReplyAsync("", embed: "Ta osoba nie ma profilu bota.".ToEmbedMessage(EMType.Error).Build());
                     return;
                 }
 
-                var embed = BuildCardGameProfile(bUser, _time.Now());
+                var embed = BuildCardGameProfile(bUser, await CardGameSummary.LoadAsync(db, bUser.Id), _time.Now());
                 embed.Author = new EmbedAuthorBuilder().WithUser(user);
 
                 if (bUser.GameDeck?.Waifu != 0)

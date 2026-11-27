@@ -35,10 +35,14 @@ namespace Artifacts
         public FakeBlacklist Blacklist { get; } = new FakeBlacklist();
         public Sanakan.Services.Session.SessionManager Sessions { get; }
         public HttpClient Client { get; }
+        public Uri KestrelUrl { get; }
         private readonly IHost _host;
         private readonly LocalHttpServer _shindenServer;
 
-        public ApiServer()
+        public ApiServer() : this(false) { }
+
+        // kestrel: a real socket listener instead of the in-memory test server, for raw connection behaviour
+        public ApiServer(bool kestrel)
         {
             Config.Model.UserKeyApps.Add(new ApiApp { Key = SiteKey, Bearer = "Shinden", Permissions = ApiAppPermission.Site });
 
@@ -58,8 +62,9 @@ namespace Artifacts
             var discord = new DiscordSocketClient();
             Sessions = new Sanakan.Services.Session.SessionManager(discord, Executor, logger);
 
-            _host = new HostBuilder().ConfigureWebHost(web => web
-                .UseTestServer()
+            _host = new HostBuilder().ConfigureWebHost(web => (kestrel
+                    ? web.UseKestrel(o => o.Listen(IPAddress.Loopback, 0))
+                    : web.UseTestServer())
                 .ConfigureServices(services =>
                 {
                     BotWebHost.AddApiServices(services, Config);
@@ -79,7 +84,17 @@ namespace Artifacts
                 })
                 .Configure(BotWebHost.UseApi)).Start();
 
-            Client = _host.GetTestClient();
+            if (kestrel)
+            {
+                var address = _host.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>().Features
+                    .Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>().Addresses.First();
+                KestrelUrl = new Uri(address);
+                Client = new HttpClient { BaseAddress = KestrelUrl };
+            }
+            else
+            {
+                Client = _host.GetTestClient();
+            }
         }
 
         public async Task<HttpClient> AsSiteAsync()
@@ -94,7 +109,7 @@ namespace Artifacts
         public static StringContent Json(string body) => new StringContent(body, Encoding.UTF8, "application/json");
 
         public static Task<HttpResponseMessage> PostSiteEndpointAsync(HttpClient client)
-            => client.PostAsync("/api/waifu/cards/character/5/update", Json("{}"));
+            => client.PostAsync("/api/waifu/character/5/sync", Json("{\"characterName\":\"x\"}"));
 
         public void Dispose()
         {
@@ -171,18 +186,22 @@ namespace Artifacts
         }
 
         [Fact]
-        public async Task OpenShindenPacks_EmptyList_Returns500Json()
+        public async Task OpenShindenPacks_EmptyList_Returns400Json()
+            => await AssertInvalidModel("/api/waifu/shinden/5/boosterpack/open");
+
+        // the key is valid, so the 400 comes from the packs
+        private async Task AssertInvalidModel(string path)
         {
             var client = await _api.AsSiteAsync();
-            await AssertMessage(await client.PostAsync("/api/waifu/shinden/5/boosterpack/open", ApiServer.Json("[]")), HttpStatusCode.InternalServerError);
+            var req = new HttpRequestMessage(HttpMethod.Post, path) { Content = ApiServer.Json("[]") };
+            req.Headers.Add("Idempotency-Key", "key-1");
+            var json = await AssertMessage(await client.SendAsync(req), HttpStatusCode.BadRequest);
+            Assert.Equal("Model is Invalid", (string)json["message"]);
         }
 
         [Fact]
-        public async Task GiveShindenPacks_EmptyList_Returns500Json()
-        {
-            var client = await _api.AsSiteAsync();
-            await AssertMessage(await client.PostAsync("/api/waifu/shinden/5/boosterpack", ApiServer.Json("[]")), HttpStatusCode.InternalServerError);
-        }
+        public async Task GiveShindenPacks_EmptyList_Returns400Json()
+            => await AssertInvalidModel("/api/waifu/shinden/5/boosterpack");
 
         [Fact]
         public async Task GiveShindenPacks_InvalidIdempotencyKey_Returns400Json()
@@ -225,11 +244,8 @@ namespace Artifacts
         }
 
         [Fact]
-        public async Task GiveDiscordPacks_EmptyList_Returns500Json()
-        {
-            var client = await _api.AsSiteAsync();
-            await AssertMessage(await client.PostAsync("/api/waifu/discord/5/boosterpack", ApiServer.Json("[]")), HttpStatusCode.InternalServerError);
-        }
+        public async Task GiveDiscordPacks_EmptyList_Returns400Json()
+            => await AssertInvalidModel("/api/waifu/discord/5/boosterpack");
 
         [Fact]
         public async Task ShindenUsername_WhenShindenReturns404_Returns404Json()
@@ -243,11 +259,15 @@ namespace Artifacts
             await AssertMessage(await _api.Client.PostAsync("/api/user/find", ApiServer.Json("\"karna\"")), HttpStatusCode.NotFound);
         }
 
-        [Fact]
-        public async Task RepairCards_WhenShindenReturns404_Returns500Json()
+        // the site sends no data by hand, as an empty JSON body or {}; both still report a missing character
+        [Theory]
+        [InlineData("")]
+        [InlineData("{}")]
+        [InlineData("null")]
+        public async Task SyncCharacter_WhenShindenReturns404_Returns404Json(string body)
         {
             var client = await _api.AsSiteAsync();
-            await AssertMessage(await client.PostAsync("/api/waifu/character/repair/1/2", null), HttpStatusCode.InternalServerError);
+            await AssertMessage(await client.PostAsync("/api/waifu/character/2/sync?from=1", ApiServer.Json(body)), HttpStatusCode.NotFound);
         }
 
         [Fact]
@@ -255,14 +275,14 @@ namespace Artifacts
         {
             _api.Executor.Accept = false;
             var client = await _api.AsSiteAsync();
-            await AssertMessage(await client.PostAsync("/api/waifu/cards/character/5/update", ApiServer.Json("{}")), (HttpStatusCode)503);
+            await AssertMessage(await client.PostAsync("/api/waifu/character/5/sync", ApiServer.Json("{\"characterName\":\"x\"}")), (HttpStatusCode)503);
         }
 
         [Fact]
         public async Task UpdateCards_Accepted_Returns200Json()
         {
             var client = await _api.AsSiteAsync();
-            await AssertMessage(await client.PostAsync("/api/waifu/cards/character/5/update", ApiServer.Json("{}")), HttpStatusCode.OK);
+            await AssertMessage(await client.PostAsync("/api/waifu/character/5/sync", ApiServer.Json("{\"characterName\":\"x\"}")), HttpStatusCode.OK);
             Assert.Single(_api.Executor.Added);
         }
     }
@@ -350,6 +370,46 @@ namespace Artifacts
             }).Select(m => $"{m.DeclaringType.Name}.{m.Name}").ToList();
 
             Assert.Empty(wrong);
+        }
+    }
+
+    public class ApiClientAbortTests : IDisposable
+    {
+        private readonly ApiServer _api = new ApiServer(kestrel: true);
+
+        public void Dispose() => _api.Dispose();
+
+        // the client announces a body and closes the connection before sending all of it
+        [Fact]
+        public async Task TruncatedBody_IsABadRequest_NotAnError()
+        {
+            using var tcp = new System.Net.Sockets.TcpClient();
+            await tcp.ConnectAsync(_api.KestrelUrl.Host, _api.KestrelUrl.Port);
+            var stream = tcp.GetStream();
+            var request = "POST /api/waifu/unique/cards/0/500 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                + "Expect: 100-continue\r\nContent-Length: 100\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(request));
+
+            // .NET 10 does not start a request whose client is already gone when it reads the headers; Kestrel sends
+            // 100 Continue only once the bot reads the body, so the connection is cut while it does
+            var reader = new StreamReader(stream, Encoding.ASCII);
+            Assert.StartsWith("HTTP/1.1 100", await reader.ReadLineAsync());
+            Assert.Equal("", await reader.ReadLineAsync());
+            await stream.WriteAsync(Encoding.ASCII.GetBytes("{\"orderBy\":"));
+            tcp.Client.Shutdown(System.Net.Sockets.SocketShutdown.Send);
+
+            // the client is gone, so the connection is closed or reset without a response
+            string rest;
+            try { rest = await reader.ReadToEndAsync(); }
+            catch (IOException) { rest = ""; }
+            Assert.Equal("", rest);
+            for (var i = 0; i < 100 && !_api.Logger.Messages.Any(x => x.Contains("/api/waifu/unique/cards/0/500")); i++)
+                await Task.Delay(50);
+
+            Assert.DoesNotContain(_api.Logger.Messages, x => Sanakan.LoggerExtensions.Parse(x).Kind == Sanakan.LogKind.Error);
+            var message = Assert.Single(_api.Logger.Messages, x => x.Contains("/api/waifu/unique/cards/0/500"));
+            Assert.Equal(Sanakan.LogKind.Routine, Sanakan.LoggerExtensions.Parse(message).Kind);
+            Assert.DoesNotContain(" at ", message);
         }
     }
 }

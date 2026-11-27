@@ -77,13 +77,13 @@ namespace Artifacts
     public class QueueFullApiTests
     {
         [Fact]
-        public async Task UpdateCardInfo_WhenQueueIsFull_Returns503()
+        public async Task CharacterSync_WhenQueueIsFull_Returns503()
         {
             var executor = new FakeExecutor { Accept = false };
-            var controller = ControllerHarness.Attach(new WaifuController(null, null, executor, null, new FakeConfig(), new FixedTime(),
+            var controller = ControllerHarness.Attach(new WaifuController(Sanakan.ShindenCompat.ShindenClient.Create(new Sanakan.Config.Model.ConfigShinden { Token = "t", UserAgent = "tests", Marmolade = "m", BaseUri = "http://127.0.0.1:9/" }, null, null, TimeSpan.FromSeconds(5)), null, executor, null, new FakeConfig(), new FixedTime(),
                 new Sanakan.Services.Shinden(null, null, null, new ListLogger(), new FixedTime()), null, null, null));
 
-            var result = await controller.UpdateCardInfoAsync(5, new Sanakan.Api.Models.CharacterCardInfoUpdate());
+            var result = await controller.SyncCharacterCardsAsync(5, 0, new Sanakan.Api.Models.CharacterCardInfoUpdate { CharacterName = "x" });
 
             Assert.Equal(503, result.StatusOf());
             Assert.Contains("queue is full", result.MessageOf());
@@ -392,25 +392,27 @@ namespace Artifacts
                 new Sanakan.Services.Shinden(null, null, null, new ListLogger(), new FixedTime()), null, null, null));
 
         [Fact]
-        public async Task GivePacks_NullBody_Returns500WithoutException()
+        public async Task GivePacks_NullBody_Returns400WithoutException()
         {
             var executor = new FakeExecutor();
             var controller = NewController(executor);
 
-            var result = await controller.GiveUserAPacksAsync(5, null);
+            var result = await controller.GiveUserAPacksAsync(5, null, "key-1");
 
-            Assert.Equal(500, result.StatusOf());
+            Assert.Equal(400, result.StatusOf());
+            Assert.Equal("Model is Invalid", ApiBody.Message(result));
             Assert.Empty(executor.Added);
         }
 
         [Fact]
-        public async Task OpenPacks_NullBody_Returns500WithoutException()
+        public async Task OpenPacks_NullBody_Returns400WithoutException()
         {
             var controller = NewController(new FakeExecutor());
 
-            var result = await controller.GiveShindenUserAPacksAndOpenAsync(5, null);
+            var result = await controller.GiveShindenUserAPacksAndOpenAsync(5, null, "key-1");
             Assert.Null(result.Value);
-            Assert.Equal(500, result.StatusOf());
+            Assert.Equal(400, result.StatusOf());
+            Assert.Equal("Model is Invalid", ApiBody.Message(result.Result));
         }
     }
 
@@ -420,7 +422,7 @@ namespace Artifacts
         public async Task Register_NullModel_Returns400()
         {
             var controller = ControllerHarness.Attach(new UserController(null, null, new ListLogger(), new FakeExecutor(),
-                new FakeConfig(), new FixedTime(), new Sanakan.Services.Shinden(null, null, null, new ListLogger(), new FixedTime()), null, null));
+                new FakeConfig(), new FixedTime(), new Sanakan.Services.Shinden(null, null, null, new ListLogger(), new FixedTime())));
 
             var result = await controller.RegisterUserAsync(null);
 
@@ -448,7 +450,7 @@ namespace Artifacts
             daemon.HandleDisconnected();
             await UserBasedExecutorBehaviorTests.WaitUntil(() => exits.Count > 0);
 
-            Assert.Equal(new[] { 1 }, exits);
+            Assert.Equal(new[] { Sanakan.ExitCodes.Restart }, exits);
         }
 
         [Fact]

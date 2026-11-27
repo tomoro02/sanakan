@@ -16,6 +16,7 @@ using Newtonsoft.Json;
 using Sanakan.Config;
 using Sanakan.Config.Model;
 using Sanakan.Database.Models;
+using Sanakan.Database.Models.Analytics;
 using Sanakan.Extensions;
 using Sanakan.Preconditions;
 using Sanakan.Services;
@@ -218,6 +219,7 @@ namespace Sanakan.Modules
             }
             catch (Exception ex)
             {
+                Logger?.LogError($"Debug: reckc: {ex}");
                 await SafeReplyAsync("", embed: $"Laud lama: {ex.Message}".ToEmbedMessage(EMType.Error).Build());
             }
         }
@@ -350,7 +352,7 @@ namespace Sanakan.Modules
                             return;
 
                         using var db = new Database.DatabaseContext(Config);
-                        await db.RemoveUserWithoutLeaveDateAsync(userId);
+                        await db.RemoveUserWithoutLeaveDateAsync(userId, _time);
                     }
                     catch (Exception ex)
                     {
@@ -407,7 +409,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var targetUser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var targetUser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
 
                 targetUser.IsBlacklisted = !targetUser.IsBlacklisted;
                 await db.SaveChangesAsync();
@@ -425,7 +427,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var targetUser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var targetUser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
 
                 targetUser.PoolType = poolType;
                 await db.SaveChangesAsync();
@@ -644,6 +646,7 @@ namespace Sanakan.Modules
                 }
                 catch (Exception ex)
                 {
+                    Logger?.LogError($"Debug: lottery {lid}: {ex}");
                     if (_lotteries.ContainsKey(lid))
                     {
                         _lotteries.TryRemove(lid, out _);
@@ -864,12 +867,25 @@ namespace Sanakan.Modules
             var progressText = LotteryProgress(progress, howMuch);
             if (progressText != null) sendMsg.Footer = new EmbedFooterBuilder().WithText(progressText);
             var msg = await SafeReplyAsync(mention, embed: sendMsg.Build());
-            await SafeAddReactionToMsg(msg, emote);
-
-            await Task.Delay(TimeSpan.FromMinutes(duration));
+            // nobody has won anything yet, so a bot stopping now just takes the lottery down
+            using (ShutdownCleanup.DeleteOnShutdown(msg))
+            {
+                await SafeAddReactionToMsg(msg, emote);
+                await Task.Delay(TimeSpan.FromMinutes(duration));
+            }
 
             var reactions = await msg.GetReactionUsersAsync(emote, 300).FlattenAsync();
             var users = reactions.Where(x => !x.IsBot).ToList();
+
+            var result = new LotteryResult
+            {
+                Date = _time.Now(),
+                GuildId = Context.Guild.Id,
+                ChannelId = Context.Channel.Id,
+                GiverId = id,
+                Prize = (int)prizeCount,
+                Participants = users.Count,
+            };
 
             IUser winner = null;
             using (var db = new Database.DatabaseContext(_config))
@@ -877,15 +893,14 @@ namespace Sanakan.Modules
                 var watch = Stopwatch.StartNew();
                 while (winner == null)
                 {
-                    if (watch.ElapsedMilliseconds > 60000)
+                    var timedOut = watch.ElapsedMilliseconds > 60000;
+                    if (timedOut || users.Count < 1)
                     {
-                        await msg.ModifyAsync(x => x.Embed = LotteryNoWinner("Nie udało się wylosować zwycięzcy."));
-                        return;
-                    }
+                        result.Outcome = result.Participants < 1 ? LotteryOutcome.NoParticipants : LotteryOutcome.NoEligibleWinner;
+                        db.LotteryResults.Add(result);
+                        await db.SaveChangesAsync();
 
-                    if (users.Count < 1)
-                    {
-                        await msg.ModifyAsync(x => x.Embed = LotteryNoWinner("Nikt nie wziął udziału."));
+                        await msg.ModifyAsync(x => x.Embed = LotteryNoWinner(timedOut ? "Nie udało się wylosować zwycięzcy." : "Nikt nie wziął udziału."));
                         return;
                     }
 
@@ -907,9 +922,14 @@ namespace Sanakan.Modules
             {
                 using (var db = new Database.DatabaseContext(Config))
                 {
-                    var won = await TransferLotteryCardsAsync(db, id, winner, count, _time);
+                    var won = await TransferLotteryCardsAsync(db, id, winner, count, _time, result);
                     if (won == null)
                     {
+                        result.WinnerId = winner.Id;
+                        result.Outcome = LotteryOutcome.NoCards;
+                        db.LotteryResults.Add(result);
+                        await db.SaveChangesAsync();
+
                         await msg.ModifyAsync(x => x.Embed = "Nie odnaleziono kart do rozdania!".ToEmbedMessage(EMType.Error).Build());
                         return;
                     }
@@ -928,14 +948,14 @@ namespace Sanakan.Modules
                         Description = $"{winner.Mention} wygrywa {Polish.Count(cardsIds.Count, "kartę", "karty", "kart")}:\n\n{Moderator.JoinWithinLimit(cardsIds, 3500, "\n", LotteryCardsShown)}",
                     };
                     if (footer.Length > 0) embToSend.Footer = new EmbedFooterBuilder().WithText(footer);
-                    msg = await SafeReplyAsync(embed: embToSend.Build());
+                    var resultMsg = await SafeReplyAsync(embed: embToSend.Build());
 
                     try
                     {
                         var privEmb = new EmbedBuilder()
                         {
                             Color = EMType.Info.Color(),
-                            Description = $"Na [loterii]({msg.GetJumpUrl()}) zdobyłeś {Polish.Count(cardsIds.Count, "kartę", "karty", "kart")}."
+                            Description = $"Na [loterii]({resultMsg.GetJumpUrl()}) zdobyłeś {Polish.Count(cardsIds.Count, "kartę", "karty", "kart")}."
                         };
 
                         var pw = await winner.CreateDMChannelAsync();
@@ -946,7 +966,7 @@ namespace Sanakan.Modules
                             if (mog == null || winner.Id == mog.Id)
                                 return;
 
-                            privEmb.Description = $"Na [loterii]({msg.GetJumpUrl()}) nie zdobyłeś {cardsIds.Count} kart.";
+                            privEmb.Description = $"Na [loterii]({resultMsg.GetJumpUrl()}) nie zdobyłeś {cardsIds.Count} kart.";
                             var mpw = await mog.CreateDMChannelAsync();
                             if (mpw != null) await mpw.SendMessageAsync("", embed: privEmb.Build());
                         }
@@ -957,8 +977,17 @@ namespace Sanakan.Modules
             // two lotteries from the same account must not draw the same card
             exe.AddOwner(id);
 
+            // the queued task deletes the message right away, so reactions go first
+            try
+            {
+                await msg.RemoveAllReactionsAsync();
+            }
+            catch (Exception ex)
+            {
+                Logger?.LogError($"Debug: lottery reactions {msg.Id}: {ex.Message}");
+            }
+
             await _executor.TryAdd(exe, TimeSpan.FromSeconds(1));
-            await msg.RemoveAllReactionsAsync();
         }
 
         internal static readonly Color LotteryWinColor = new Color(59, 165, 93);
@@ -986,7 +1015,8 @@ namespace Sanakan.Modules
             Description = $"{reason} Karty zostają u rozdającego.",
         }.Build();
 
-        internal static async Task<(List<string> Cards, int Scalpels, int Ultimates, bool AnyWishlist)?> TransferLotteryCardsAsync(Database.DatabaseContext db, ulong giverId, IUser winner, uint count, ISystemTime time)
+        internal static async Task<(List<string> Cards, int Scalpels, int Ultimates, bool AnyWishlist)?> TransferLotteryCardsAsync(Database.DatabaseContext db, ulong giverId, IUser winner, uint count, ISystemTime time,
+            LotteryResult result = null)
         {
             // the giver can hold tens of thousands of cards, so only ids are read and just the drawn cards are loaded
             var idsToSelect = await db.Cards.AsQueryable().Where(x => x.GameDeckId == giverId).Select(x => x.Id).ToListAsync();
@@ -994,7 +1024,7 @@ namespace Sanakan.Modules
                 return null;
 
             // cards are moved by GameDeckId, only the winner's wishlist is needed
-            var winnerUser = await db.GetUserOrCreateSimpleAsync(winner.Id);
+            var winnerUser = await db.GetUserOrCreateSimpleAsync(winner.Id, time);
 
             var drawn = new List<ulong>();
             for (int i = 0; i < count && idsToSelect.Count > 0; i++)
@@ -1037,6 +1067,14 @@ namespace Sanakan.Modules
 
             await db.UserActivities.AddAsync(new Services.UserActivityBuilder(time)
                 .WithUser(winnerUser, winner).WithType(Database.Models.ActivityType.WonLottery).Build());
+
+            if (result != null)
+            {
+                result.WinnerId = winner.Id;
+                result.CardsWon = cardsIds.Count;
+                result.Outcome = LotteryOutcome.Won;
+                db.LotteryResults.Add(result);
+            }
 
             await db.SaveChangesAsync();
             // the most special and most wanted cards go to the top of the results
@@ -1113,7 +1151,7 @@ namespace Sanakan.Modules
                 var userRelease = new List<string>();
                 foreach (var thisCard in thisCards)
                 {
-                    _waifu.DeleteCardImageIfExist(thisCard);
+                    _waifu.DeleteCardImageIfExist(thisCard, false);
                     db.Cards.Remove(thisCard);
                     userRelease.Add(CacheTags.User(thisCard.GameDeckId));
                 }
@@ -1127,29 +1165,14 @@ namespace Sanakan.Modules
         }
 
         [Command("prst"), RequireDev]
-        [Summary("resetuje profil użytkownika")]
+        [Summary("resetuje profil użytkownika do domyślnego i usuwa jego obrazki; odblokowania zostają")]
         [Remarks("Karna")]
         public async Task ResetUserProfileAsync([Summary("nazwa użytkownika")]SocketGuildUser user)
         {
             using (var db = new Database.DatabaseContext(Config))
-            {
-                var bUser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                await new Services.Profiles.ProfileStore(_img, _time).ResetAsync(db, await db.GetUserOrCreateSimpleAsync(user.Id, _time), removePictures: true);
 
-                bUser.BackgroundProfileUri = Dir.GetResource("np/pbg.png");
-                bUser.StatsStyleSettings = ProfileSettings.Default;
-                bUser.PremiumCustomProfileOverlayUrl = null;
-                bUser.StatsReplacementProfileUri = null;
-                bUser.AvatarBorder = AvatarBorder.Base;
-                bUser.ProfileType = ProfileType.Stats;
-                bUser.CustomProfileOverlayUrl = null;
-                bUser.ProfileShadowsOpacity = 0.7f;
-
-                await db.SaveChangesAsync();
-
-                QueryCache.ExpireTag(new string[] { CacheTags.User(user.Id) });
-
-                await SafeReplyAsync("", embed: $"Zresetowano profil użytkownika: {user.Mention}".ToEmbedMessage(EMType.Success).Build());
-            }
+            await SafeReplyAsync("", embed: $"Zresetowano profil użytkownika: {user.Mention}".ToEmbedMessage(EMType.Success).Build());
         }
 
         [Command("level"), RequireDev]
@@ -1159,7 +1182,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var bUser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
 
                 bUser.Level = level;
                 bUser.ExpCnt = Services.ExperienceManager.CalculateExpForLevel(level);
@@ -1225,7 +1248,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var bUser = await db.GetUserOrCreateAsync(user.Id);
+                var bUser = await db.GetUserOrCreateAsync(user.Id, _time);
                 var thisCards = db.Cards.Include(x => x.Tags).Where(x => (x.LastIdOwner == user.Id || (x.FirstIdOwner == user.Id && x.LastIdOwner == 0)) && x.GameDeckId == 1).ToList();
                 if (thisCards.Count < 1)
                 {
@@ -1294,7 +1317,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var user = await db.GetUserOrCreateAsync(id);
+                var user = await db.GetUserOrCreateAsync(id, _time);
                 user.GameDeck.Cards.Clear();
 
                 await db.SaveChangesAsync();
@@ -1312,7 +1335,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                await db.RemoveUserAsync(id, cards);
+                await db.RemoveUserAsync(id, _time, cards);
             }
 
             await SafeReplyAsync("", embed: $"Użytkownik o id: `{id}` został wymazany.".ToEmbedMessage(EMType.Success).Build());
@@ -1562,6 +1585,42 @@ namespace Sanakan.Modules
             Config.Save();
 
             await SafeReplyAsync("", embed: $"Ustawiono próg dystansu scamowych obrazków na `{distance}`.".ToEmbedMessage(EMType.Success).Build());
+        }
+
+        [Command("apiurl"), Priority(1), RequireDev]
+        [Summary("wyświetla lub ustawia publiczny adres API, przez który embedy pokazują aktualne awatary (off - linki do CDN Discorda)")]
+        [Remarks("https://api.example.pl/")]
+        public async Task SetPublicApiUrlAsync([Summary("adres albo off")] string url = null)
+        {
+            var config = Config.Get();
+            if (url == null)
+            {
+                var current = string.IsNullOrWhiteSpace(config.PublicApiUrl) ? "brak (awatary z CDN Discorda)" : config.PublicApiUrl;
+                await SafeReplyAsync("", embed: $"Publiczny adres API: `{current}`".ToEmbedMessage(EMType.Info).Build());
+                return;
+            }
+
+            if (url.Equals("off", StringComparison.OrdinalIgnoreCase))
+            {
+                config.PublicApiUrl = null;
+                Config.Save();
+                await SafeReplyAsync("", embed: "Awatary w embedach linkują do CDN Discorda.".ToEmbedMessage(EMType.Success).Build());
+                return;
+            }
+
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp)
+                || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+            {
+                await SafeReplyAsync("", embed: "Podaj pełny adres http(s) bez parametrów.".ToEmbedMessage(EMType.Error).Build());
+                return;
+            }
+
+            config.PublicApiUrl = uri.ToString();
+            Config.Save();
+
+            var test = Context.User.GetEmbedAvatarUrl();
+            await SafeReplyAsync("", embed: $"Publiczny adres API: `{uri}`\nTest: {test}\nJeśli ikonka obok nicku tej wiadomości się nie wyświetla, Discord nie dociera pod ten adres."
+                .ToEmbedMessage(EMType.Success).WithUser(Context.User).Build());
         }
 
         [Command("phash", RunMode = RunMode.Async), Priority(1), RequireDevOrTester]
@@ -2043,6 +2102,151 @@ namespace Sanakan.Modules
             await Context.Channel.SendFileAsync(stream, "tldr.txt");
         }
 
+        [Command("exchanges import", RunMode = RunMode.Async), Priority(1), RequireDev]
+        [Summary("odtwarza historię wymian z wiadomości bota na kanale wymian (pomija już znane, można powtarzać lub wznowić od id wiadomości)")]
+        [Remarks("#wymiany 1234567890")]
+        public async Task ImportExchangesAsync([Summary("kanał wymian")] ITextChannel channel, [Summary("id wiadomości, przed którą zacząć (wznowienie)")] ulong before = 0)
+        {
+            // two imports at once could both add the same player's name
+            if (!await _exchangeImport.WaitAsync(0))
+            {
+                await SafeReplyAsync("", embed: "Import wymian już trwa, uruchom kolejny kanał po jego zakończeniu.".ToEmbedMessage(EMType.Error).Build());
+                return;
+            }
+            try
+            {
+                await RunExchangeImportAsync(channel, before);
+            }
+            finally
+            {
+                _exchangeImport.Release();
+            }
+        }
+
+        private static readonly SemaphoreSlim _exchangeImport = new SemaphoreSlim(1, 1);
+
+        private async Task RunExchangeImportAsync(ITextChannel channel, ulong before)
+        {
+            var msg = await SafeReplyAsync("", embed: $"Przeglądam {channel.Mention}...".ToEmbedMessage(EMType.Info).Build());
+
+            var status = new System.Runtime.CompilerServices.StrongBox<string>();
+            using var done = new CancellationTokenSource();
+            var updates = Task.Run(async () =>
+            {
+                string shown = null;
+                while (msg != null)
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(5), done.Token); }
+                    catch (OperationCanceledException) { return; }
+
+                    var now = Volatile.Read(ref status.Value);
+                    if (now == null || now == shown) continue;
+                    shown = now;
+                    try { await msg.ModifyAsync(x => x.Embed = now.ToEmbedMessage(EMType.Info).Build()); }
+                    catch (Exception ex) { Logger?.LogError($"Cmd: exchanges import progress: {ex.Message}"); }
+                }
+            });
+
+            string report;
+            var progress = new ExchangeImport.Result();
+            try
+            {
+                var result = await ExchangeImport.ImportAsync(() => new Database.DatabaseContext(Config),
+                    async from => (from == null ? await channel.GetMessagesAsync(100).FlattenAsync()
+                        : await channel.GetMessagesAsync(from.Value, Direction.Before, 100).FlattenAsync()).ToList(),
+                    Context.Client.CurrentUser.Id, before == 0 ? null : before,
+                    x => { progress = x; Volatile.Write(ref status.Value, ExchangeImport.Describe(x, false)); });
+                report = ExchangeImport.Describe(result, true);
+                Logger?.Log($"Cmd: {report}");
+            }
+            catch (Exception ex)
+            {
+                report = $"{ExchangeImport.Describe(progress, false)}\nPrzerwano: {ex.Message}. Wznów od tej wiadomości.";
+                Logger?.LogError($"Cmd: exchanges import: {ex}");
+            }
+            finally
+            {
+                done.Cancel();
+                await updates;
+            }
+
+            if (msg != null)
+                await msg.ModifyAsync(x => x.Embed = report.ToEmbedMessage(EMType.Success).Build());
+            else
+                await SafeReplyAsync("", embed: report.ToEmbedMessage(EMType.Success).Build());
+        }
+
+        [Command("orphans", RunMode = RunMode.Async), Priority(1), RequireDev]
+        [Summary("liczy obrazki kart i profili, których karty lub gracza nie ma już w bazie (niczego nie usuwa)")]
+        [Remarks("7")]
+        public async Task CountOrphanFilesAsync([Summary("pomija pliki młodsze niż tyle dni")]uint days = 7)
+        {
+            var msg = await SafeReplyAsync("", embed: "Wczytuję karty i graczy z bazy...".ToEmbedMessage(EMType.Info).Build());
+
+            // the message shows the progress, edited every few seconds to stay within Discord's limits
+            var status = new System.Runtime.CompilerServices.StrongBox<string>();
+            using var done = new CancellationTokenSource();
+            var updates = Task.Run(async () =>
+            {
+                string shown = null;
+                while (msg != null)
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(3), done.Token); }
+                    catch (OperationCanceledException) { return; }
+
+                    var now = Volatile.Read(ref status.Value);
+                    if (now == null || now == shown) continue;
+                    shown = now;
+                    try { await msg.ModifyAsync(x => x.Embed = now.ToEmbedMessage(EMType.Info).Build()); }
+                    catch (Exception ex) { Logger?.LogError($"Cmd: orphans progress: {ex.Message}"); }
+                }
+            });
+
+            List<OrphanFiles.Result> results;
+            try
+            {
+                results = await OrphanFiles.ScanAsync(() => new Database.DatabaseContext(Config), _time.Now().ToUniversalTime().AddDays(-days),
+                    progress: (name, files) => Volatile.Write(ref status.Value, $"Liczę **{name}**: przejrzano {files} plików..."));
+            }
+            finally
+            {
+                done.Cancel();
+                await updates;
+            }
+
+            var report = OrphanFiles.Describe(results, (int)days).ToEmbedMessage(EMType.Info).Build();
+            if (msg != null)
+                await msg.ModifyAsync(x => x.Embed = report);
+            else
+                await SafeReplyAsync("", embed: report);
+        }
+
+        [Command("profile migrate", RunMode = RunMode.Async), Priority(1), RequireDev]
+        [Summary("przenosi stare profile na profil z warstw, z ich obrazkami i odblokowaniami (tylko brakujące, można powtarzać)")]
+        [Remarks("")]
+        public async Task MigrateProfilesAsync()
+        {
+            var msg = await SafeReplyAsync("", embed: "Szukam starych profili do przeniesienia...".ToEmbedMessage(EMType.Info).Build());
+            var store = new Services.Profiles.ProfileStore(_img, _time);
+            var last = DateTime.MinValue;
+
+            var report = await store.MigrateAllAsync(() => new Database.DatabaseContext(Config), (done, all) =>
+            {
+                // Discord takes a few edits a minute
+                if (msg == null || DateTime.UtcNow - last < TimeSpan.FromSeconds(5))
+                    return;
+                last = DateTime.UtcNow;
+                _ = msg.ModifyAsync(x => x.Embed = $"Przeniesiono {done} z {all} profili...".ToEmbedMessage(EMType.Info).Build());
+            });
+
+            var text = $"Przeniesione profile: **{report.Converted}** z {report.Candidates}." + (report.Failed > 0 ? $"\nNie udało się: **{report.Failed}** (można uruchomić ponownie)." : "");
+            var embed = text.ToEmbedMessage(report.Failed > 0 ? EMType.Warning : EMType.Success).Build();
+            if (msg != null)
+                await msg.ModifyAsync(x => x.Embed = embed);
+            else
+                await SafeReplyAsync("", embed: embed);
+        }
+
         [Command("lvlbadge", RunMode = RunMode.Async), RequireDevOrTester]
         [Summary("generuje przykładowy obrazek otrzymania poziomu")]
         [Remarks("2150 \"Krótki nick\"")]
@@ -2059,7 +2263,7 @@ namespace Sanakan.Modules
             }
 
             using (var badge = await _img.GetLevelUpBadgeAsync(nickname ?? "Very very long nickname of trolly user",
-                level, usr.GetUserOrDefaultAvatarUrl(), usr.Roles.OrderByDescending(x => x.Position).First().Color, highlight))
+                level, usr.GetUserOrDefaultAvatarUrl(), usr.Roles.OrderByDescending(x => x.Position).First().Colors.PrimaryColor, highlight))
             {
                 using (var badgeStream = badge.ToWebpStream())
                 {
@@ -2159,7 +2363,7 @@ namespace Sanakan.Modules
             var item = itemType.ToItem(count, quality);
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateAsync(user.Id);
+                var botuser = await db.GetUserOrCreateAsync(user.Id, _time);
                 botuser.GameDeck.AddItem(item);
 
                 await db.SaveChangesAsync();
@@ -2180,7 +2384,7 @@ namespace Sanakan.Modules
             var item = itemType.ToItem(count, quality);
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateAsync(user.Id);
+                var botuser = await db.GetUserOrCreateAsync(user.Id, _time);
                 if (botuser.GameDeck.RemoveItem(item, 1, false))
                 {
                     await db.SaveChangesAsync();
@@ -2216,7 +2420,7 @@ namespace Sanakan.Modules
             card.Source = CardSource.GodIntervention;
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateAsync(user.Id);
+                var botuser = await db.GetUserOrCreateAsync(user.Id, _time);
                 botuser.GameDeck.Cards.Add(card);
 
                 await botuser.GameDeck.RemoveCharacterFromWishListAsync(card.Character, db);
@@ -2265,7 +2469,7 @@ namespace Sanakan.Modules
         private async Task GiveFakeCardAsync(Database.DatabaseContext db, SocketGuildUser user, string name, string title, ulong characterId)
         {
             {
-                var botuser = await db.GetUserOrCreateAsync(user.Id);
+                var botuser = await db.GetUserOrCreateAsync(user.Id, _time);
 
                 var card = _waifu.GenerateNewCard(user, name, title, characterId);
                 card.Source = CardSource.GodIntervention;
@@ -2413,7 +2617,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
                 botuser.ScCnt += amount;
 
                 await db.SaveChangesAsync();
@@ -2431,7 +2635,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
                 botuser.AcCnt += amount;
 
                 await db.SaveChangesAsync();
@@ -2449,7 +2653,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
                 botuser.GameDeck.Karma += amount;
 
                 await db.SaveChangesAsync();
@@ -2467,7 +2671,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
                 botuser.TcCnt += amount;
 
                 await db.SaveChangesAsync();
@@ -2485,7 +2689,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
                 botuser.GameDeck.PVPCoins += amount;
 
                 await db.SaveChangesAsync();
@@ -2503,7 +2707,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
                 botuser.GameDeck.CTCnt += amount;
 
                 await db.SaveChangesAsync();
@@ -2521,7 +2725,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
                 botuser.ExpCnt += amount;
 
                 await db.SaveChangesAsync();
@@ -2539,7 +2743,7 @@ namespace Sanakan.Modules
         {
             using (var db = new Database.DatabaseContext(Config))
             {
-                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var botuser = await db.GetUserOrCreateSimpleAsync(user.Id, _time);
                 botuser.Warnings += amount;
 
                 await db.SaveChangesAsync();
@@ -2595,27 +2799,28 @@ namespace Sanakan.Modules
         public async Task TurnOffAsync()
         {
             await SafeReplyAsync("", embed: "To dobry czas by umrzeć.".ToEmbedMessage(EMType.Bot).Build());
+            await ShutdownCleanup.RunAsync(Logger, ShutdownCleanup.Timeout);
             await Context.Client.LogoutAsync();
             _spawn.DumpData();
             _eCounter.DumpData();
 
             await Task.Delay(1500);
-            Environment.Exit(0);
+            Environment.Exit(ExitCodes.Stop);
         }
 
         [Command("update", RunMode = RunMode.Async), RequireDev]
-        [Summary("wyłącza bota z kodem 200")]
+        [Summary("wyłącza bota, który pobiera aktualizację i uruchamia się ponownie")]
         [Remarks("")]
         public async Task TurnOffWithUpdateAsync()
         {
             await SafeReplyAsync("", embed: "To już czas?".ToEmbedMessage(EMType.Bot).Build());
+            await ShutdownCleanup.RunAsync(Logger, ShutdownCleanup.Timeout);
             await Context.Client.LogoutAsync();
-            System.IO.File.Create("./updateNow");
             _spawn.DumpData();
             _eCounter.DumpData();
 
             await Task.Delay(1500);
-            Environment.Exit(200);
+            Environment.Exit(ExitCodes.Update);
         }
 
         [Command("bavatar", RunMode = RunMode.Async), RequireDev]

@@ -50,9 +50,8 @@ namespace Sanakan.Services
             _commands = new Dictionary<ulong, ulong>();
             _characters = new Dictionary<ulong, ulong>();
 
-#if !DEBUG
-            _client.MessageReceived += HandleMessageAsync;
-#endif
+            if (!BuildInfo.IsDebug)
+                _client.MessageReceived += HandleMessageAsync;
         }
 
         public static long CalculateExpForLevel(long level, double lm = LM) => (level <= 0) ? 0 : Convert.ToInt64(Math.Floor(Math.Pow(level / lm, 2)) + 1);
@@ -66,7 +65,7 @@ namespace Sanakan.Services
                 return null;
 
             return config.RolesPerLevel.Where(x => x.Level == (ulong)level).Select(x => guild.GetRole(x.Role))
-                .Where(x => x != null).OrderByDescending(x => x.Position).FirstOrDefault()?.Color;
+                .Where(x => x != null).OrderByDescending(x => x.Position).FirstOrDefault()?.Colors.PrimaryColor;
         }
 
         public async Task NotifyAboutLevelAsync(SocketGuildUser user, ISocketMessageChannel channel, long level)
@@ -78,7 +77,7 @@ namespace Sanakan.Services
             }
 
             using (var badge = await _img.GetLevelUpBadgeAsync(user.GetUserNickInGuild(),
-                level, user.GetUserOrDefaultAvatarUrl(true), user.Roles.OrderByDescending(x => x.Position).First().Color, highlight))
+                level, user.GetUserOrDefaultAvatarUrl(true), user.Roles.OrderByDescending(x => x.Position).First().Colors.PrimaryColor, highlight))
             {
                 using (var badgeStream = badge.ToWebpStream())
                 {
@@ -159,7 +158,7 @@ namespace Sanakan.Services
                     if (!db.Users.AsNoTracking().Any(x => x.Id == user.Id))
                     {
                         var task = CreateUserTask(user);
-                        await _executor.TryAdd(new Executable("add user", task, user.Id), TimeSpan.FromSeconds(1));
+                        await _executor.TryAdd(new Executable("add user", task, user.Id, reason: "auto:nowy gracz"), TimeSpan.FromSeconds(1));
                     }
                 }
             }
@@ -218,7 +217,7 @@ namespace Sanakan.Services
             var characters = _characters[user.Id];
             var task = CreateTask(user, message.Channel, fullP, messages, commands, characters, calculateExp);
 
-            if (!await _executor.TryAdd(new Executable("add exp", task, user.Id), TimeSpan.FromSeconds(1)))
+            if (!await _executor.TryAdd(new Executable("add exp", task, user.Id, reason: "auto:aktywność"), TimeSpan.FromSeconds(1)))
                 return;
 
             _exp[user.Id] -= fullP;
@@ -334,7 +333,7 @@ namespace Sanakan.Services
             using (var db = CreateDatabaseContext())
             {
                 db.SuppressCacheInvalidation = true;
-                var usr = await db.GetUserOrCreateSimpleAsync(user.Id);
+                var usr = await db.GetUserOrCreateLightAsync(user.Id, _time);
                 if (usr == null) throw new InvalidOperationException("Experience user was not loaded.");
 
                 ApplyProgress(usr, exp, messages, commands, characters);

@@ -498,13 +498,10 @@ namespace Sanakan.Services.PocketWaifu
                     if (createdAt < dateToCheck)
                     {
                         var fileName = Path.GetFileName(filePath);
-                        var miniFilePath = $"{Dir.CardsMiniatures}/{fileName}";
                         var profileFilePath = $"{Dir.CardsInProfiles}/{fileName}";
 
                         File.Delete(filePath);
                         deletedImages.Add(filePath);
-                        File.Delete(miniFilePath);
-                        deletedImages.Add(miniFilePath);
                         File.Delete(profileFilePath);
                         deletedImages.Add(profileFilePath);
 
@@ -685,10 +682,7 @@ namespace Sanakan.Services.PocketWaifu
                 new ItemWithCost(104,   ItemType.RandomBoosterPackSingleE.ToItem()),
                 new ItemWithCost(989,   ItemType.BigRandomBoosterPackE.ToItem()),
                 new ItemWithCost(1409,  ItemType.RandomTitleBoosterPackSingleE.ToItem()),
-                new ItemWithCost(159,   ItemType.RandomNormalBoosterPackB.ToItem()),
-                new ItemWithCost(199,   ItemType.RandomNormalBoosterPackA.ToItem()),
-                new ItemWithCost(249,   ItemType.RandomNormalBoosterPackS.ToItem()),
-                new ItemWithCost(399,   ItemType.RandomNormalBoosterPackSS.ToItem()),
+                new ItemWithCost(404,   ItemType.SeasonBoosterPack.ToItem()),
                 new ItemWithCost(369,   ItemType.ResetCardValue.ToItem()),
                 new ItemWithCost(4999,  ItemType.SetCustomAnimatedImage.ToItem()),
                 new ItemWithCost(444,   ItemType.GiveTagSlot.ToItem()),
@@ -723,14 +717,14 @@ namespace Sanakan.Services.PocketWaifu
             return new ItemWithCost[]
             {
                 new ItemWithCost(6,     ItemType.AffectionRecoveryBig.ToItem()),
-                new ItemWithCost(35,    ItemType.IncreaseExpBig.ToItem()),
-                new ItemWithCost(395,   ItemType.IncreaseUpgradeCnt.ToItem()),
-                new ItemWithCost(1665,  ItemType.SetCustomImage.ToItem()),
-                new ItemWithCost(165,   ItemType.RandomBoosterPackSingleE.ToItem()),
-                new ItemWithCost(1500,  ItemType.BigRandomBoosterPackE.ToItem()),
-                new ItemWithCost(125,   ItemType.CreationItemBase.ToItem()),
-                new ItemWithCost(921,   ItemType.SetCustomBorder.ToItem()),
-                new ItemWithCost(216,   ItemType.ChangeBorderVariant.ToItem()),
+                new ItemWithCost(18,    ItemType.IncreaseExpBig.ToItem()),
+                new ItemWithCost(99,    ItemType.IncreaseUpgradeCnt.ToItem()),
+                new ItemWithCost(345,   ItemType.SetCustomImage.ToItem()),
+                new ItemWithCost(99,    ItemType.RandomBoosterPackSingleE.ToItem()),
+                new ItemWithCost(939,   ItemType.BigRandomBoosterPackE.ToItem()),
+                new ItemWithCost(37,    ItemType.CreationItemBase.ToItem()),
+                new ItemWithCost(172,   ItemType.SetCustomBorder.ToItem()),
+                new ItemWithCost(49,    ItemType.ChangeBorderVariant.ToItem()),
             };
         }
 
@@ -765,6 +759,8 @@ namespace Sanakan.Services.PocketWaifu
                     return CardSource.Shop;
             }
         }
+
+        public string GetShopItemLabel(ShopType type, int number, ItemWithCost item) => $"{GetShopName(type)}:{number}:{item.Item.Name}";
 
         public string GetShopName(ShopType type)
         {
@@ -936,6 +932,7 @@ namespace Sanakan.Services.PocketWaifu
             bool isWrongType = false;
             ulong boosterPackTitleId = 0;
             string boosterPackTitleName = "";
+            string boosterPackSeason = null;
             const int minCharactersInPack = 8;
             switch (thisItem.Item.Type)
             {
@@ -983,6 +980,16 @@ namespace Sanakan.Services.PocketWaifu
                     boosterPackTitleId = titleInfo.Id;
                     break;
 
+                case ItemType.SeasonBoosterPack:
+                    var season = await _shinden.GetCurrentSeasonAsync();
+                    if (season == null || season.Characters.Count == 0)
+                    {
+                        return $"{discordUser.Mention} nie udało się pobrać obecnego sezonu z Shindena, spróbuj później.".ToEmbedMessage(EMType.Error).Build();
+                    }
+                    boosterPackTitleName = $" ({season.Name()})";
+                    boosterPackSeason = season.Key;
+                    break;
+
                 case ItemType.PreAssembledAsuna:
                 case ItemType.PreAssembledGintoki:
                 case ItemType.PreAssembledMegumin:
@@ -1001,7 +1008,7 @@ namespace Sanakan.Services.PocketWaifu
 
             using (var db = new Database.DatabaseContext(config))
             {
-                var bUser = await db.GetUserOrCreateAsync(discordUser.Id);
+                var bUser = await db.GetUserOrCreateWithCardsAsync(discordUser.Id, _time);
                 if (!CheckIfUserCanBuy(type, bUser, realCost))
                 {
                     return $"{discordUser.Mention} nie posiadasz wystarczającej liczby {GetShopCurrencyName(type)}!".ToEmbedMessage(EMType.Error).Build();
@@ -1015,6 +1022,11 @@ namespace Sanakan.Services.PocketWaifu
                         if (boosterPackTitleId != 0)
                         {
                             booster.Title = boosterPackTitleId;
+                            booster.Name += boosterPackTitleName;
+                        }
+                        if (boosterPackSeason != null)
+                        {
+                            booster.Season = boosterPackSeason;
                             booster.Name += boosterPackTitleName;
                         }
                         if (booster != null)
@@ -1046,6 +1058,8 @@ namespace Sanakan.Services.PocketWaifu
 
                 RemoveMoneyFromUser(type, bUser, realCost);
 
+                // the same label as the shop's can_afford, so sales can be set against it; it stays inside this call
+                GameTelemetry.Reason = GetShopItemLabel(type, selectedItem + 1, thisItem);
                 await db.SaveChangesAsync();
 
                 QueryCache.ExpireTag(new string[] { CacheTags.User(bUser.Id) });
@@ -1132,7 +1146,7 @@ namespace Sanakan.Services.PocketWaifu
             }
             else
             {
-                if (critical) defence /= 2;
+                // a critical hit does not lower the defence: against a tank it then dealt five times a normal hit and precision decided the fight
                 // defence above the enemy's attack would make an ultimate card almost immortal
                 damage = Math.Max(attack - defence, attack * UltimateMinDamageShare);
             }
@@ -1359,20 +1373,39 @@ namespace Sanakan.Services.PocketWaifu
             return nDef;
         }
 
-        public static bool Strike(RoundInfo round, CardWithHealth attacker, CardWithHealth target, bool secondStrike)
+        // a hit that kills its target passes the unused part on to one more card of the same deck, which can dodge it but passes nothing further
+        public static bool Strike(RoundInfo round, CardWithHealth attacker, CardWithHealth target, bool secondStrike, IEnumerable<CardWithHealth> fighters = null)
         {
             var info = new AttackInfo { AtkCardId = attacker.Card.Id, DefCardId = target.Card.Id, SecondStrike = secondStrike };
+            var excess = Hit(round, attacker, target, info, null, 1);
+            if (info.Dodged)
+                return false;
+
+            var next = fighters?.Where(x => x != target && x.Health > 0 && x.Card.GameDeckId == target.Card.GameDeckId).ToList();
+            if (excess > 0 && next?.Count > 0)
+            {
+                var carried = Fun.GetOneRandomFrom(next);
+                Hit(round, attacker, carried, new AttackInfo { AtkCardId = attacker.Card.Id, DefCardId = carried.Card.Id, Carried = true }, info.Critical, excess);
+            }
+            return true;
+        }
+
+        // returns the part of the hit left over after killing the target
+        private static double Hit(RoundInfo round, CardWithHealth attacker, CardWithHealth target, AttackInfo info, bool? critical, double share)
+        {
             round.Fights.Add(info);
 
-            if (target.Card.Dere == Dere.Dandere && Fun.TakeATry(DereAbility.DandereDodgeChance))
+            var dodgeChance = target.Card.GetDodgeChance(attacker.Card);
+            if (dodgeChance > 0 && Fun.TakeATry(dodgeChance))
             {
                 info.Dodged = true;
                 info.TargetHp = target.Health;
-                return false;
+                return 0;
             }
 
-            info.Critical = Fun.TakeATry(attacker.Card.GetCritChance());
-            var dmg = GetFA(attacker.Card, target.Card, info.Critical);
+            // a front card shields the others and cannot hit critically
+            info.Critical = critical ?? (!attacker.Front && Fun.TakeATry(attacker.Card.GetCritChance()));
+            var dmg = GetFA(attacker.Card, target.Card, info.Critical) * share;
             if (attacker.Card.Dere == Dere.Yandere && attacker.Health < attacker.MaxHealth * DereAbility.YandereRageBelow)
             {
                 dmg *= DereAbility.YandereRageMultiplier;
@@ -1385,9 +1418,11 @@ namespace Sanakan.Services.PocketWaifu
             }
 
             info.Dmg = dmg;
+            var before = target.Health;
             target.Health -= dmg;
             if (target.Health < 1)
                 target.Health = 0;
+            var excess = dmg > before ? (dmg - before) / dmg : 0;
 
             if (target.Card.Dere == Dere.Deredere && !target.Healed && target.Health > 0 && target.Health < target.MaxHealth * DereAbility.DeredereHealBelow)
             {
@@ -1403,7 +1438,7 @@ namespace Sanakan.Services.PocketWaifu
             else
                 hpSnap.Hp = target.Health;
 
-            return true;
+            return excess;
         }
 
         public string GetDeathLog(FightHistory fight, List<PlayerInfo> players)
@@ -1467,15 +1502,17 @@ namespace Sanakan.Services.PocketWaifu
             var log = new StringBuilder();
             log.AppendLine($"Pojedynek: {string.Join(" vs ", players.Select(PlayerName))}");
             log.AppendLine();
-            log.AppendLine("Karty na start");
+            log.AppendLine("Karty na start (karty z przodu są celem dwa razy częściej i nie trafiają krytycznie)");
             foreach (var player in players)
             {
                 log.AppendLine($"{PlayerName(player)}:");
-                foreach (var card in player.Cards)
+                var front = DeckLines.GetFrontCards(player.Cards);
+                foreach (var card in player.Cards.OrderBy(x => front.Contains(x.Id) ? 0 : 1))
                 {
-                    log.AppendLine($"  {card.Name} (WID {card.Id}, {card.GetCardRealRarity()}) · {card.Dere} · życie {card.GetHealthWithPenalty()} · atak {card.GetAttackWithBonus()}"
+                    var line = $"{(front.Contains(card.Id) ? "przód" : "tył")}{(card.Line == CardLine.Auto ? " (auto)" : "")}";
+                    log.AppendLine($"  {card.Name} (WID {card.Id}, {card.GetCardRealRarity()}) · {line} · {card.Dere} · życie {card.GetHealthWithPenalty()} · atak {card.GetAttackWithBonus()}"
                         + $" · obrona {card.GetDefenceWithBonus()} · precyzja {card.GetCritChance():0.#}% · moc {card.CalculateCardPower():0}");
-                    var ability = card.Dere.GetAbilityDescription();
+                    var ability = card.GetAbilityDescription();
                     if (ability != null)
                         log.AppendLine($"     zdolność: {ability}");
                     if (!card.HasImage())
@@ -1489,7 +1526,7 @@ namespace Sanakan.Services.PocketWaifu
                 log.AppendLine($"Runda {i + 1}");
                 foreach (var attack in fight.Rounds[i].Fights)
                 {
-                    var who = $"{(attack.SecondStrike ? "⚔ drugi cios: " : "")}{Label(attack.AtkCardId)} → {Label(attack.DefCardId)}";
+                    var who = $"{(attack.SecondStrike ? "⚔ drugi cios: " : "")}{(attack.Carried ? "↪ nadwyżka: " : "")}{Label(attack.AtkCardId)} → {Label(attack.DefCardId)}";
                     if (attack.Dodged)
                     {
                         log.AppendLine($"  {who}: unik");
@@ -1516,7 +1553,7 @@ namespace Sanakan.Services.PocketWaifu
 
         public static string CriticalHitsLine(FightHistory fight, List<PlayerInfo> players)
         {
-            var critical = fight.Rounds.SelectMany(x => x.Fights).Where(x => x.Critical).Select(x => x.AtkCardId).ToList();
+            var critical = fight.Rounds.SelectMany(x => x.Fights).Where(x => x.Critical && !x.Carried).Select(x => x.AtkCardId).ToList();
             if (critical.Count == 0)
                 return "";
 
@@ -1531,10 +1568,11 @@ namespace Sanakan.Services.PocketWaifu
 
             foreach (var player in players)
             {
+                var front = DeckLines.GetFrontCards(player.Cards);
                 foreach (var card in player.Cards)
                 {
                     var health = card.GetHealthWithPenalty();
-                    totalCards.Add(new CardWithHealth() { Card = card, Health = health, MaxHealth = health });
+                    totalCards.Add(new CardWithHealth() { Card = card, Health = health, MaxHealth = health, Front = front.Contains(card.Id) });
                 }
             }
 
@@ -1544,7 +1582,7 @@ namespace Sanakan.Services.PocketWaifu
             while (fight)
             {
                 var round = new RoundInfo();
-                totalCards = totalCards.Shuffle().ToList();
+                totalCards = totalCards.RandomOrder().ToList();
 
                 foreach (var card in totalCards)
                 {
@@ -1554,14 +1592,14 @@ namespace Sanakan.Services.PocketWaifu
                     var enemies = totalCards.Where(x => x.Health > 0 && x.Card.GameDeckId != card.Card.GameDeckId).ToList();
                     if (enemies.Count() > 0)
                     {
-                        Strike(round, card, Fun.GetOneRandomFrom(enemies), false);
+                        Strike(round, card, DeckLines.PickTarget(enemies, x => x.Front), false, totalCards);
 
                         // on its own turn, so the bonus does not grow with the number of enemies hitting it
                         if (card.Card.Dere == Dere.Bodere && card.Health > 0 && Fun.TakeATry(DereAbility.BodereSecondStrikeChance))
                         {
                             enemies = enemies.Where(x => x.Health > 0).ToList();
                             if (enemies.Count > 0)
-                                Strike(round, card, Fun.GetOneRandomFrom(enemies), true);
+                                Strike(round, card, DeckLines.PickTarget(enemies, x => x.Front), true, totalCards);
                         }
                     }
                 }
@@ -1595,9 +1633,12 @@ namespace Sanakan.Services.PocketWaifu
         {
             var page = 0;
             var msg = new List<Embed>();
-            var cardsStrings = list.Select(x => $"{x.GetString(false, false, true)} · moc {x.CardPower:0}");
+            var cards = list.ToList();
+            var front = DeckLines.GetFrontCards(cards);
+            var cardsStrings = cards.OrderBy(x => front.Contains(x.Id) ? 0 : 1)
+                .Select(x => $"**{(front.Contains(x.Id) ? "przód" : "tył")}**{(x.Line == CardLine.Auto ? " (auto)" : "")} · {x.GetString(false, false, true)} · moc {x.CardPower:0}").ToList();
             var perPage = cardsStrings.SplitList(10);
-            var deckPower = UserExtension.CombineCardPowers(list.Select(x => x.CalculateCardPower()));
+            var deckPower = UserExtension.CombineCardPowers(cards.Select(x => x.CalculateCardPower()));
 
             foreach (var p in perPage)
             {
@@ -1605,7 +1646,7 @@ namespace Sanakan.Services.PocketWaifu
                 {
                     Color = EMType.Info.Color(),
                     Title = "Aktywne karty",
-                    Footer = new EmbedFooterBuilder().WithText($"Strona {++page} z {perPage.Count} · moc talii {deckPower:0}"),
+                    Footer = new EmbedFooterBuilder().WithText($"Strona {++page} z {perPage.Count} · moc talii {deckPower:0} · linię zmienisz poleceniem linia"),
                     Description = string.Join("\n", p).TrimToLength(),
                 }.Build());
             }
@@ -1626,8 +1667,8 @@ namespace Sanakan.Services.PocketWaifu
 
         public async Task<string> GetWaifuProfileImageAsync(Card card, ITextChannel trashCh)
         {
-            var url = Api.Models.CardFinalView.GetCardProfileInShindenUrl(card);
             var uri = await GetCardProfileUrlIfExistAsync(card);
+            var url = Api.Models.CardFinalView.GetCardProfileInShindenUrl(card);
             if (!card.IsAnimatedImage || (card.IsAnimatedImage && !FileIsTooBigToSend(uri)))
             {
                 try
@@ -1835,7 +1876,7 @@ namespace Sanakan.Services.PocketWaifu
                     if (pack.Characters.Count > 1)
                         id = Fun.GetOneRandomFrom(pack.Characters);
 
-                    chara = await _shinden.GetCharacterInfoAsync(id.Character);
+                    chara = await _shinden.GetCharacterInfoAsync(id);
                 }
                 else if (!string.IsNullOrEmpty(pack.Season))
                 {
@@ -1875,7 +1916,7 @@ namespace Sanakan.Services.PocketWaifu
                         continue;
                     }
 
-                    var newCard = GenerateNewCard(user, chart.CharInfo, pack.RarityExcludedFromPack.Select(x => x.Rarity).ToList());
+                    var newCard = GenerateNewCard(user, chart.CharInfo, pack.GetExcludedRarities());
                     if (pack.MinRarity != Rarity.E && i == pack.CardCnt - 1)
                         newCard = GenerateNewCard(user, chart.CharInfo, pack.MinRarity);
 
@@ -1888,7 +1929,7 @@ namespace Sanakan.Services.PocketWaifu
 
                 if (chara != null)
                 {
-                    var newCard = GenerateNewCard(user, chara, pack.RarityExcludedFromPack.Select(x => x.Rarity).ToList());
+                    var newCard = GenerateNewCard(user, chara, pack.GetExcludedRarities());
                     if (pack.MinRarity != Rarity.E && i == pack.CardCnt - 1)
                         newCard = GenerateNewCard(user, chara, pack.MinRarity);
 
@@ -1907,30 +1948,55 @@ namespace Sanakan.Services.PocketWaifu
             return cardsFromPack;
         }
 
-        public async Task<string> GenerateAndSaveCardAsync(Card card, CardImageType type = CardImageType.Normal, bool fromApi = false)
+        public async Task<string> GenerateAndSaveCardAsync(Card card, CardImageType type = CardImageType.Normal)
+            => (await GenerateAndSaveCardAsync(card, type, false, false)).Path;
+
+        // Returns null when the image is not ready within the wait; the drawing goes on and saves it.
+        public async Task<string> GetCardImageAsync(Card card, CardImageType type, TimeSpan wait)
+        {
+            try
+            {
+                return await GenerateAndSaveCardAsync(card, type).WaitAsync(wait);
+            }
+            catch (TimeoutException)
+            {
+                ImageQueue?.CountLateRequest();
+                return null;
+            }
+        }
+
+        public async Task<CardDrawing> DrawInBackgroundAsync(ulong cardId, bool force)
+        {
+            Card card;
+            using (var db = new Database.DatabaseContext(_config))
+            {
+                card = await db.Cards.AsNoTracking().FirstOrDefaultAsync(x => x.Id == cardId);
+            }
+
+            return card == null ? CardDrawing.Removed : await DrawInBackgroundAsync(card, force);
+        }
+
+        internal async Task<CardDrawing> DrawInBackgroundAsync(Card card, bool force)
+            => (await GenerateAndSaveCardAsync(card, CardImageType.Normal, force, true)).Result;
+
+        // background: a card whose picture could not be downloaded is not saved, so it is not left without it for good;
+        // it is drawn when someone wants to see it
+        private async Task<(string Path, CardDrawing Result)> GenerateAndSaveCardAsync(Card card, CardImageType type, bool force, bool background)
         {
             var ext = card.IsCardAnimated() ? AnimatedCardExtension : NormalCardExtension;
             string imageLocation = $"{Dir.Cards}/{card.Id}.{ext}";
-            string sImageLocation = $"{Dir.CardsMiniatures}/{card.Id}.{ext}";
             string pImageLocation = $"{Dir.CardsInProfiles}/{card.Id}.{ext}";
 
-            var toReturn = type switch
-            {
-                CardImageType.Small => sImageLocation,
-                CardImageType.Profile => pImageLocation,
-                _ => imageLocation,
-            };
-
-            if (fromApi && _cardGenLocker.IsInUse(card.Id))
-                return toReturn;
+            // no miniatures are drawn any more, Small gets the full card
+            var toReturn = type == CardImageType.Profile ? pImageLocation : imageLocation;
 
             using (await _cardGenLocker.LockAsync(card.Id))
             {
                 // a generation that failed half way leaves some files missing, so all of them are checked, not just the requested one
-                var cardMissing = !File.Exists(imageLocation) || !File.Exists(sImageLocation);
-                var profileMissing = !File.Exists(pImageLocation);
+                var cardMissing = force || !File.Exists(imageLocation);
+                var profileMissing = force || !File.Exists(pImageLocation);
                 if (!cardMissing && !profileMissing)
-                    return toReturn;
+                    return (toReturn, CardDrawing.AlreadyDrawn);
 
                 var pictures = new ImageProcessing.CardPictureCache();
                 try
@@ -1939,8 +2005,24 @@ namespace Sanakan.Services.PocketWaifu
                     {
                         using (var image = await _img.GetWaifuCardAsync(card, pictures))
                         {
-                            image.SaveToPath(imageLocation);
-                            image.SaveToPath(sImageLocation, 133);
+                            if (background && pictures.HasFailure)
+                            {
+                                if (force)
+                                    DeleteCardFiles(card);
+                                return (toReturn, CardDrawing.NoPicture);
+                            }
+
+                            // the picture is likely there a moment later (e.g. the image host restarts): the card is shown
+                            // from a temporary file and drawn again next time, the saved files stay as they were
+                            if (pictures.TemporaryFailure)
+                            {
+                                if (type != CardImageType.Profile)
+                                    return (SaveTemporaryCard(image, card.Id, ext), CardDrawing.NoPicture);
+                            }
+                            else
+                            {
+                                image.SaveToPath(imageLocation);
+                            }
                         }
                     }
 
@@ -1948,6 +2030,16 @@ namespace Sanakan.Services.PocketWaifu
                     {
                         using (var cardImage = await _img.GetWaifuInProfileCardAsync(card, pictures))
                         {
+                            if (background && pictures.HasFailure)
+                            {
+                                if (force)
+                                    DeleteCardFiles(card);
+                                return (toReturn, CardDrawing.NoPicture);
+                            }
+
+                            if (pictures.TemporaryFailure)
+                                return (type == CardImageType.Profile ? SaveTemporaryCard(cardImage, card.Id, ext) : toReturn, CardDrawing.NoPicture);
+
                             cardImage.SaveToPath(pImageLocation);
                         }
                     }
@@ -1955,13 +2047,46 @@ namespace Sanakan.Services.PocketWaifu
                 catch (Exception ex)
                 {
                     _logger.LogError($"Waifu: generating card {card.Id}: {ex.Message}");
+                    return (toReturn, CardDrawing.Failed);
                 }
             }
 
-            return toReturn;
+            return (toReturn, CardDrawing.Drawn);
         }
 
-        public void DeleteCardImageIfExist(Card card)
+        // The picture of the character was replaced on Shinden: cards still holding the old url get the current one, and their
+        // saved images, which may have been drawn without the picture, are removed so they are drawn again.
+        public async Task MoveCharacterPictureAsync(ulong characterId, string oldUrl, string newUrl)
+        {
+            using var db = new Database.DatabaseContext(_config);
+            var cards = await db.Cards.AsQueryable().Where(x => x.Character == characterId && x.Image == oldUrl).ToListAsync();
+            if (cards.Count == 0)
+                return;
+
+            foreach (var card in cards)
+            {
+                card.Image = newUrl;
+                DeleteCardImageIfExist(card, false);
+            }
+
+            await db.SaveChangesAsync();
+            QueryCache.ExpireTag(cards.Select(x => CacheTags.User(x.GameDeckId)).Distinct().ToArray());
+        }
+
+        public CardImageQueue ImageQueue { get; set; }
+
+        // redraw: the card stays and is drawn again in the background; not for removed cards or many cards at once
+        public void DeleteCardImageIfExist(Card card, bool redraw = true)
+        {
+            // a drawing in progress may have read the card before this change and save its images after the files are deleted
+            var drawing = _cardGenLocker.IsInUse(card.Id);
+            DeleteCardFiles(card);
+
+            if (redraw)
+                ImageQueue?.Enqueue(card.Id, drawing || _cardGenLocker.IsInUse(card.Id));
+        }
+
+        private void DeleteCardFiles(Card card)
         {
             var toRemove = new List<string>()
             {
@@ -1990,12 +2115,32 @@ namespace Sanakan.Services.PocketWaifu
             }
         }
 
+        public static readonly TimeSpan TemporaryCardLifetime = TimeSpan.FromMinutes(15);
+
+        // a card without its picture, for this one reply; files older than TemporaryCardLifetime go away on the way
+        private string SaveTemporaryCard(SixLabors.ImageSharp.Image image, ulong cardId, string ext)
+        {
+            try
+            {
+                var old = DateTime.UtcNow - TemporaryCardLifetime;
+                foreach (var file in Directory.EnumerateFiles(Dir.TemporaryCards).Where(x => File.GetLastWriteTimeUtc(x) < old))
+                    File.Delete(file);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError($"Waifu: removing old temporary cards: {ex.Message}");
+            }
+
+            Directory.CreateDirectory(Dir.TemporaryCards);
+            var path = $"{Dir.TemporaryCards}/{cardId}-{Guid.NewGuid():N}.{ext}";
+            return image.SaveToPath(path);
+        }
+
         private async Task<string> GetCardUrlIfExistAsync(Card card, bool force = false)
         {
             string ext = card.IsCardAnimated() ? AnimatedCardExtension : NormalCardExtension;
             string imageLocation = $"{Dir.Cards}/{card.Id}.{ext}";
-            string sImageLocation = $"{Dir.CardsMiniatures}/{card.Id}.{ext}";
-            bool generate = (!File.Exists(imageLocation) || !File.Exists(sImageLocation) || force) && card.Id != 0;
+            bool generate = (!File.Exists(imageLocation) || force) && card.Id != 0;
             return generate ? await GenerateAndSaveCardAsync(card) : imageLocation;
         }
 
@@ -2052,8 +2197,8 @@ namespace Sanakan.Services.PocketWaifu
 
         public async Task<string> GetWaifuCardImageAsync(Card card, ITextChannel trashCh)
         {
-            var url = Api.Models.CardFinalView.GetCardBaseInShindenUrl(card);
             var uri = await GetCardUrlIfExistAsync(card);
+            var url = Api.Models.CardFinalView.GetCardBaseInShindenUrl(card);
             if (!card.IsAnimatedImage || (card.IsAnimatedImage && !FileIsTooBigToSend(uri)))
             {
                 try
@@ -2180,9 +2325,11 @@ namespace Sanakan.Services.PocketWaifu
             foreach (var chunk in cardsId.SplitList(200))
                 contentTable.Add($"**Karty:** {string.Join(", ", chunk)}");
 
-            foreach (var character in charactersId)
+            var characterInfos = await BoundedParallel.SelectAsync(charactersId, BoundedParallel.ShindenLookups, id => _shinden.GetCharacterInfoAsync(id));
+            var titleInfos = await BoundedParallel.SelectAsync(titlesId, BoundedParallel.ShindenLookups, id => _shinden.GetInfoFromTitleAsync(id));
+
+            foreach (var (character, charInfo) in charactersId.Zip(characterInfos))
             {
-                var charInfo = await _shinden.GetCharacterInfoAsync(character);
                 if (charInfo != null)
                 {
                     if (tldr) contentTable.Add($"P[{charInfo.Id}] {charInfo} {charInfo.CharacterUrl}");
@@ -2194,9 +2341,8 @@ namespace Sanakan.Services.PocketWaifu
                 }
             }
 
-            foreach (var title in titlesId)
+            foreach (var (title, titleInfo) in titlesId.Zip(titleInfos))
             {
-                var titleInfo = await _shinden.GetInfoFromTitleAsync(title);
                 if (titleInfo != null)
                 {
                     var url = "https://shinden.pl/";
@@ -2219,7 +2365,7 @@ namespace Sanakan.Services.PocketWaifu
             }.Build()).ToList();
         }
 
-        public async Task<IEnumerable<Card>> GetCardsFromWishlistAsync(List<ulong> cardsId, List<ulong> charactersId, List<ulong> titlesId, Database.DatabaseContext db, IEnumerable<Card> userCards)
+        public async Task<IEnumerable<Card>> GetCardsFromWishlistAsync(List<ulong> cardsId, List<ulong> charactersId, List<ulong> titlesId, Database.DatabaseContext db, ICollection<ulong> ownedCharacters)
         {
             var cards = new List<Card>();
             if (cardsId != null)
@@ -2236,15 +2382,14 @@ namespace Sanakan.Services.PocketWaifu
             if (titlesId != null)
             {
                 var charactersInTitles = new List<ulong>();
-                foreach (var id in titlesId)
+                foreach (var charsFromTitle in await BoundedParallel.SelectAsync(titlesId, BoundedParallel.ShindenLookups, id => _shinden.GetCharactersFromTitleAsync(id)))
                 {
-                    var charsFromTitle = await _shinden.GetCharactersFromTitleAsync(id);
                     if (charsFromTitle != null && charsFromTitle.Count > 0)
                     {
                         charactersInTitles.AddRange(charsFromTitle.Where(x => x.CharacterId.HasValue).Select(x => x.CharacterId.Value));
                     }
                 }
-                characters.AddRange(charactersInTitles.Where(c => !userCards.Any(x => x.Character == c)));
+                characters.AddRange(charactersInTitles.Where(c => !ownedCharacters.Contains(c)));
             }
 
             if (characters.Count > 0)
@@ -2256,6 +2401,56 @@ namespace Sanakan.Services.PocketWaifu
             }
 
             return cards.Distinct().ToList();
+        }
+
+        // The wishlist view: filters run in the query and each owner's deck with its user is loaded once and shared by
+        // that owner's cards, instead of a copy per card (the API keeps GetCardsFromWishlistAsync and its output).
+        public async Task<List<Card>> GetWishlistCardsAsync(Database.DatabaseContext db, User owner, List<ulong> cardsId, List<ulong> charactersId,
+            List<ulong> titlesId, ulong onlyDeckId, bool hideFavs, bool hideBlocked, bool hideInactive)
+        {
+            var characters = new List<ulong>(charactersId ?? new List<ulong>());
+            if (titlesId != null && titlesId.Count > 0)
+            {
+                var owned = await db.GetOwnedCharactersAsync(owner.Id);
+                foreach (var charsFromTitle in await BoundedParallel.SelectAsync(titlesId, BoundedParallel.ShindenLookups, id => _shinden.GetCharactersFromTitleAsync(id)))
+                {
+                    if (charsFromTitle != null)
+                        characters.AddRange(charsFromTitle.Where(x => x.CharacterId.HasValue && !owned.Contains(x.CharacterId.Value)).Select(x => x.CharacterId.Value));
+                }
+            }
+
+            var favId = _tags.GetTagId(TagType.Favorite);
+            IQueryable<Card> Filter(IQueryable<Card> query)
+            {
+                query = onlyDeckId != 0 ? query.Where(x => x.GameDeckId == onlyDeckId) : query.Where(x => x.GameDeckId != owner.Id);
+                if (hideFavs)
+                    query = query.Where(x => !x.Tags.Any(t => t.Id == favId));
+                if (hideBlocked)
+                    query = query.Where(x => x.IsTradable);
+                return query.Include(x => x.Tags).AsNoTracking().AsSplitQuery();
+            }
+
+            // id order like the old single query; sorted here because SQLite cannot order by ulong
+            var cards = new List<Card>();
+            if (cardsId != null && cardsId.Count > 0)
+                cards.AddRange((await Filter(db.Cards.AsQueryable().Where(x => cardsId.Contains(x.Id))).ToListAsync()).OrderBy(x => x.Id));
+
+            if (characters.Count > 0)
+            {
+                characters = characters.Distinct().ToList();
+                cards.AddRange((await Filter(db.Cards.AsQueryable().Where(x => characters.Contains(x.Character))).ToListAsync()).OrderBy(x => x.Id));
+            }
+
+            // a card wished both by itself and by its character is listed once
+            cards = cards.GroupBy(x => x.Id).Select(x => x.First()).ToList();
+
+            var deckIds = cards.Select(x => x.GameDeckId).Distinct().ToList();
+            var decks = await db.GameDecks.AsQueryable().Include(x => x.User).AsNoTracking().Where(x => deckIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id);
+            foreach (var card in cards)
+                card.GameDeck = decks.GetValueOrDefault(card.GameDeckId);
+
+            var now = _time.Now();
+            return cards.Where(x => x.GameDeck?.User != null && (!hideInactive || x.GameDeck.IsUserActive(now))).ToList();
         }
 
         public string EndExpedition(User user, Card card, bool showStats = false)
@@ -2496,7 +2691,7 @@ namespace Sanakan.Services.PocketWaifu
                 card.DestroyOrRelease(user, release);
 
                 user.GameDeck.Cards.Remove(card);
-                DeleteCardImageIfExist(card);
+                DeleteCardImageIfExist(card, false);
             }
 
             string actionStr = release ? "uwolni" : "zniszczy";
@@ -2809,11 +3004,7 @@ namespace Sanakan.Services.PocketWaifu
                     if (card.Image is null && !card.FromFigure && !card.Unique)
                         return ExecutionResult.FromError("Aby ustawić własny obrazek, karta musi posiadać wcześniej ustawiony główny (na stronie)!");
 
-                    var (isUrlToImage, imageExt) = await _img.IsUrlToImageAsync(imgCheck.Url);
-                    if (!isUrlToImage)
-                        return ExecutionResult.FromError("Nie został podany bezpośredni adres do obrazka!");
-
-                    if (card.FromFigure && !_imgExtWithAlpha.Any(x => x.Equals(imageExt, StringComparison.CurrentCultureIgnoreCase)))
+                    if (card.FromFigure && !_imgExtWithAlpha.Any(x => x.Equals(imgCheck.Extension, StringComparison.CurrentCultureIgnoreCase)))
                         return ExecutionResult.FromError("Format obrazka nie pozwala na przeźroczystość, która jest wymagana do kart ultimate!");
 
                     bool isAnim = item.Type == ItemType.SetCustomAnimatedImage;
@@ -3116,26 +3307,8 @@ namespace Sanakan.Services.PocketWaifu
                 return await _helper.SendEmbedsOnDMAsync(discordUser, pages, tldr);
             }
 
-            var cards = await GetCardsFromWishlistAsync(c, p, t, db, user.GameDeck.Cards);
-
-            if (filrerById != 0)
-                cards = cards.Where(x => x.GameDeckId == filrerById);
-            else
-                cards = cards.Where(x => x.GameDeckId != user.Id);
-
-            if (hideFavs)
-            {
-                var favId = _tags.GetTagId(TagType.Favorite);
-                cards = cards.Where(x => !x.Tags.Any(t => t.Id == favId));
-            }
-
-            if (hideBlocked)
-                cards = cards.Where(x => x.IsTradable);
-
-            if (hideInactive)
-                cards = cards.Where(x => x.GameDeck.IsUserActive(_time.Now()));
-
-            if (cards.IsNullOrEmpty())
+            var cards = await GetWishlistCardsAsync(db, user, c, p, t, filrerById, hideFavs, hideBlocked, hideInactive);
+            if (cards.Count == 0)
                 return ExecutionResult.FromError("nie odnaleziono kart.");
 
             return await _helper.SendEmbedsOnDMAsync(discordUser, await GetWaifuFromCharacterTitleSearchResultAsync(cards, hideNames, guild, showShindenUrl, tldr), tldr);

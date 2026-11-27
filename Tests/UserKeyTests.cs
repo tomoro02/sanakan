@@ -77,7 +77,7 @@ namespace Artifacts
             options.Setup(x => x.Get(It.IsAny<string>())).Returns(new AuthenticationSchemeOptions());
 
             var handler = new UserKeyAuthenticationHandler(options.Object, NullLoggerFactory.Instance,
-                UrlEncoder.Default, new SystemClock(), new FakeConfig());
+                UrlEncoder.Default, new FakeConfig());
 
             var scheme = new AuthenticationScheme(UserKeyAuthenticationHandler.SchemeName, null, typeof(UserKeyAuthenticationHandler));
             await handler.InitializeAsync(scheme, context);
@@ -309,8 +309,8 @@ namespace Artifacts
         [Theory]
         [InlineData(ApiAppPermission.None)]
         [InlineData(ApiAppPermission.UserKeys)]
-        [InlineData(ApiAppPermission.Info)]
-        [InlineData(ApiAppPermission.UserKeys | ApiAppPermission.Info)]
+        [InlineData(ApiAppPermission.Sansite)]
+        [InlineData(ApiAppPermission.UserKeys | ApiAppPermission.Sansite)]
         public void AppWithoutSite_Returns403(ApiAppPermission permissions)
         {
             var config = new FakeConfig();

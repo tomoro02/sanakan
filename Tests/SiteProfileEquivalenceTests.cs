@@ -48,7 +48,7 @@ namespace Artifacts
         {
             if (_tags != null) return _tags;
             using var db = new DatabaseContext(_config);
-            return _tags = await TagHelper.CreateAsync(db);
+            return _tags = await TagHelper.CreateAsync(db, _time);
         }
 
         private Waifu NewWaifu() => new Waifu(null, null, null, new ListLogger(), null, null, null, _time, null, null, _config);
@@ -294,10 +294,10 @@ namespace Artifacts
         }
 
         [Fact]
-        public async Task BlacklistedAndUnknown_KeepStatusCodes()
+        public async Task Blacklisted_Returns403_Unknown404()
         {
             await SeedAsync(5, blacklisted: true);
-            Assert.Equal(401, (await CurrentAsync()).Result.StatusOf());
+            Assert.Equal(403, (await CurrentAsync()).Result.StatusOf());
 
             var controller = ControllerHarness.Attach(new WaifuController(null, NewWaifu(), new FakeExecutor(), await TagsAsync(), _config, _time,
                 null, null, new Expedition(_time), null));

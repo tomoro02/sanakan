@@ -36,7 +36,7 @@ namespace Artifacts
         {
             private readonly Func<DatabaseContext> _factory;
             public TestController(FakeExecutor executor, FixedTime time, Func<DatabaseContext> factory)
-                : base(null, null, new ListLogger(), executor, new FakeConfig(), time, null, null, null)
+                : base(null, null, new ListLogger(), executor, new FakeConfig(), time, null)
                 => _factory = factory;
             protected override DatabaseContext CreateDatabaseContext() => _factory();
         }
@@ -248,18 +248,17 @@ namespace Artifacts
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
-        public async Task WithoutHeader_ReturnsBeforeSave_AndEachRequestChangesTc(bool byDiscord)
+        public async Task WithoutHeader_Returns400_AndChangesNothing(bool byDiscord)
         {
-            Assert.Equal(200, (await Send(byDiscord, null)).StatusOf());
-            Assert.Equal(InitialTc, Balance());
-            await RunQueuedAsync();
-            Assert.Equal(InitialTc + 100, Balance());
-
             _executor.RunImmediately = true;
-            Assert.Equal(200, (await Send(byDiscord, null)).StatusOf());
-            Assert.Equal(InitialTc + 200, Balance());
-            Assert.Equal(2, TransferCount());
-            Assert.Equal(0, RecordCount());
+
+            var res = await Send(byDiscord, null);
+
+            Assert.Equal(400, res.StatusOf());
+            Assert.Equal("Idempotency-Key is required", ApiBody.Message(res));
+            Assert.Empty(_executor.Added);
+            Assert.Equal(InitialTc, Balance());
+            Assert.Equal(0, TransferCount());
         }
 
         [Theory]
@@ -312,6 +311,26 @@ namespace Artifacts
             Assert.Equal(200, (await Send(false, key)).StatusOf());
             Assert.Equal(InitialTc + 200, Balance());
             Assert.Equal(3, RecordCount());
+        }
+
+        // the site relies on the key being checked before the account: a saved transfer stays a replay after unlinking
+        [Fact]
+        public async Task SavedTransfer_IsReplayed_AfterTheAccountWasUnlinked()
+        {
+            _executor.RunImmediately = true;
+            var key = NewKey();
+            Assert.Equal(200, (await Send(false, key)).StatusOf());
+            using (var db = Open())
+            {
+                (await db.Users.SingleAsync(x => x.Id == DiscordId)).Shinden = 0;
+                await db.SaveChangesAsync();
+            }
+
+            var replay = Controller();
+            Assert.Equal(200, (await Send(false, key, controller: replay)).StatusOf());
+            Assert.Equal("true", replay.Response.Headers[Idempotency.ReplayedHeader].ToString());
+            Assert.Equal(InitialTc + 100, Balance());
+            Assert.Equal(1, TransferCount());
         }
 
         [Fact]

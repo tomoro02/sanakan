@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Security.Claims;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
@@ -35,6 +36,44 @@ namespace Sanakan.Api.Controllers
 
         /// <summary>Zabezpiecza przesunięcie (uint) przed przepełnieniem rzutowania na int.</summary>
         private static int ClampOffset(uint offset) => (int)Math.Min(offset, int.MaxValue);
+
+        private static readonly TimeSpan SearchCountLifetime = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan CardImageWait = TimeSpan.FromSeconds(3);
+        private const string CardImageRetryAfter = "3";
+
+        // a text search has to scan every card to count its results, so the count is kept while the same results are paged
+        // or sorted; other filters are counted every time. A player's list drops it when the player's cards change.
+        private static async Task<int> CountFilteredCardsAsync(Database.DatabaseContext db, IQueryable<Card> filtered, CardsQueryFilter filter, ulong deckId)
+        {
+            if (string.IsNullOrEmpty(filter.SearchText))
+                return await filtered.CountAsync();
+
+            var options = new MemoryCacheEntryOptions().SetAbsoluteExpiration(SearchCountLifetime);
+            var tags = deckId == 0 ? Array.Empty<string>() : new[] { CacheTags.User(deckId) };
+            var counts = await QueryCache.GetOrLoadAsync(db, SearchCountKey(filter, deckId), async () => new List<int> { await filtered.CountAsync() }, options, tags);
+            return counts[0];
+        }
+
+        // the sort order and the page do not change the count
+        internal static string SearchCountKey(CardsQueryFilter filter, ulong deckId)
+        {
+            static string Ids(IEnumerable<ulong> ids) => ids == null ? "" : string.Join(",", ids.Distinct().OrderBy(x => x));
+            return $"search-count-{deckId}|{filter.SearchText.ToLowerInvariant()}|in:{Ids(filter.IncludeTags?.Select(x => x.Id))}|{filter.FilterTagsMethod}"
+                + $"|ex:{Ids(filter.ExcludeTags?.Select(x => x.Id))}|cards:{Ids(filter.CardIds)}|chars:{Ids(filter.CharIds)}";
+        }
+
+        // the page is picked by ids only, so MySQL sorts narrow rows instead of whole cards (a tag can have 200k cards);
+        // then only the cards of the page are loaded, in the picked order
+        private static async Task<List<Card>> LoadPageAsync(Database.DatabaseContext db, IQueryable<Card> filtered, uint offset, uint count, Func<IQueryable<Card>, IQueryable<Card>> load)
+        {
+            var ids = await filtered.Select(x => x.Id).Skip(ClampOffset(offset)).Take((int)Math.Min(count, MaxCardsPerRequest)).ToListAsync();
+            if (ids.Count == 0)
+                return new List<Card>();
+
+            var position = ids.Select((id, index) => (id, index)).ToDictionary(x => x.id, x => x.index);
+            var cards = await load(db.Cards.AsQueryable().Where(x => ids.Contains(x.Id))).ToListAsync();
+            return cards.OrderBy(x => position[x.Id]).ToList();
+        }
         private const int MaxFilterItems = 1000;
         private const int MaxSearchTextLength = 100;
 
@@ -54,6 +93,8 @@ namespace Sanakan.Api.Controllers
 
         private const string ShindenPacksIdempotencyScope = "shinden-boosterpack";
         private const string ShindenOpenIdempotencyScope = "shinden-boosterpack-open";
+        private const string DiscordPacksIdempotencyScope = "discord-boosterpack";
+        private const string PlayerOpenIdempotencyScope = "player-boosterpack-open";
 
         public WaifuController(ShindenClient shClient, Waifu waifu, IExecutor executor, TagHelper tags,
             IConfig config, ISystemTime time, Services.Shinden shinden, DiscordSocketClient client, Expedition expedition,
@@ -172,18 +213,20 @@ namespace Sanakan.Api.Controllers
 
             using (var db = new Database.DatabaseContext(_config))
             {
-                var query = db.Cards.AsQueryable().AsSplitQuery().Include(x => x.GameDeck).ThenInclude(x => x.User).Include(x => x.Tags).AsNoTrackingWithIdentityResolution();
+                var query = db.Cards.AsQueryable().TagWith(Database.CardListHint.Tag);
                 if (!string.IsNullOrEmpty(filter.SearchText))
                 {
-                    query = query.Where(x => x.Name.Contains(filter.SearchText) || x.Title.Contains(filter.SearchText));
+                    query = query.TagWith(Database.CardListHint.SearchTag)
+                        .Where(x => x.Name.Contains(filter.SearchText) || x.Title.Contains(filter.SearchText));
                 }
 
                 query = CardsQueryFilter.Use(filter.OrderBy, query);
                 query = FilterCardsByIds(query, filter);
                 query = FilterCardsByTags(query, filter);
-                var cards = await query.Skip(ClampOffset(offset)).Take((int)Math.Min(count, MaxCardsPerRequest)).ToListAsync();
+                var cards = await LoadPageAsync(db, query, offset, count,
+                    page => page.AsSplitQuery().Include(x => x.GameDeck).ThenInclude(x => x.User).Include(x => x.Tags).AsNoTrackingWithIdentityResolution());
 
-                return new FilteredCards{TotalCards = await query.CountAsync(), Cards = await ToViewWithUsernamesAsync(cards)};
+                return new FilteredCards{TotalCards = await CountFilteredCardsAsync(db, query, filter, 0), Cards = await ToViewWithUsernamesAsync(cards)};
             }
         }
 
@@ -246,6 +289,7 @@ namespace Sanakan.Api.Controllers
         /// <param name="count">liczba kart</param>
         /// <param name="filter">filtry listy</param>
         /// <returns>lista kart</returns>
+        /// <response code="403">User on blacklist</response>
         /// <response code="404">User not found</response>
         [HttpPost("user/{id}/cards/{offset}/{count}"), AllowAnonymous]
         public async Task<ActionResult<FilteredCards>> GetUsersCardsByShindenIdWithOffsetAndFilterAsync(ulong id, uint offset, uint count, [FromBody]CardsQueryFilter filter)
@@ -264,10 +308,11 @@ namespace Sanakan.Api.Controllers
 
                 if (user.IsBlacklisted)
                 {
-                    return "User on blacklist".ToResponse(401);
+                    return "User on blacklist".ToResponse(403);
                 }
 
-                var query = db.Cards.AsQueryable().AsSplitQuery().Where(x => x.GameDeckId == user.GameDeck.Id).Include(x => x.Tags).AsNoTrackingWithIdentityResolution();
+                var deckId = user.GameDeck.Id;
+                var query = db.Cards.AsQueryable().TagWith(Database.CardListHint.Tag).Where(x => x.GameDeckId == deckId);
                 if (!string.IsNullOrEmpty(filter.SearchText))
                 {
                     query = query.Where(x => x.Name.Contains(filter.SearchText) || x.Title.Contains(filter.SearchText));
@@ -278,9 +323,9 @@ namespace Sanakan.Api.Controllers
                 query = FilterCardsByTags(query, filter);
 
                 var username = await GetUsernameAsync(user.Shinden);
-                var cards = await query.Skip(ClampOffset(offset)).Take((int)Math.Min(count, MaxCardsPerRequest)).ToListAsync();
+                var cards = await LoadPageAsync(db, query, offset, count, page => page.AsSplitQuery().Include(x => x.Tags).AsNoTrackingWithIdentityResolution());
 
-                return new FilteredCards{TotalCards = await query.CountAsync(), Cards = cards.ToView(username, id, _time)};
+                return new FilteredCards{TotalCards = await CountFilteredCardsAsync(db, query, filter, deckId), Cards = cards.ToView(username, id, _time)};
             }
         }
 
@@ -291,6 +336,7 @@ namespace Sanakan.Api.Controllers
         /// <param name="offset">przesunięcie</param>
         /// <param name="count">liczba kart</param>
         /// <returns>lista kart</returns>
+        /// <response code="403">User on blacklist</response>
         /// <response code="404">User not found</response>
         [HttpGet("user/{id}/cards/{offset}/{count}"), AllowAnonymous]
         public async Task<ActionResult<IEnumerable<CardFinalView>>> GetUsersCardsByShindenIdWithOffsetAsync(ulong id, uint offset, uint count)
@@ -306,7 +352,7 @@ namespace Sanakan.Api.Controllers
 
                 if (user.IsBlacklisted)
                 {
-                    return "User on blacklist".ToResponse(401);
+                    return "User on blacklist".ToResponse(403);
                 }
 
                 var cards = await db.Cards.AsQueryable().AsSplitQuery().Where(x => x.GameDeckId == user.GameDeck.Id).Include(x => x.Tags).OrderBy(x => x.Id).Skip(ClampOffset(offset)).Take((int)Math.Min(count, MaxCardsPerRequest)).AsNoTrackingWithIdentityResolution().ToListAsync();
@@ -346,7 +392,7 @@ namespace Sanakan.Api.Controllers
         /// <param name="id">id użytkownika shindena</param>
         /// <returns>lista życzeń</returns>
         /// <response code="404">User not found</response>
-        /// <response code="401">User wishlist is private</response>
+        /// <response code="403">User on blacklist / User wishlist is private</response>
         [HttpGet("user/shinden/{id}/wishlist/raw"), AllowAnonymous]
         public async Task<ActionResult<IEnumerable<WishlistObject>>> GetUsersRawWishlistByShindenIdAsync(ulong id)
         {
@@ -361,12 +407,12 @@ namespace Sanakan.Api.Controllers
 
                 if (user.IsBlacklisted)
                 {
-                    return "User on blacklist".ToResponse(401);
+                    return "User on blacklist".ToResponse(403);
                 }
 
                 if (user.GameDeck.WishlistIsPrivate)
                 {
-                    return "User wishlist is private".ToResponse(401);
+                    return "User wishlist is private".ToResponse(403);
                 }
 
                 return Ok(user.GameDeck.Wishes);
@@ -395,6 +441,7 @@ namespace Sanakan.Api.Controllers
         /// </summary>
         /// <param name="id">id użytkownika shindena</param>
         /// <returns>profil</returns>
+        /// <response code="403">User on blacklist</response>
         /// <response code="404">User not found</response>
         [HttpGet("user/{id}/profile"), AllowAnonymous]
         public async Task<ActionResult<UserSiteProfile>> GetUserWaifuProfileAsync(ulong id)
@@ -427,9 +474,10 @@ namespace Sanakan.Api.Controllers
 
                 if (user.IsBlacklisted)
                 {
-                    return "User on blacklist".ToResponse(401);
+                    return "User on blacklist".ToResponse(403);
                 }
 
+                var pvp = (await QueryCache.GetOrLoadAsync(db, $"user-site-pvp-{id}", () => CountSiteProfilePvpAsync(db, user.GameDeck.Id), expireTime, profileTags)).First();
                 var cardDetails = _waifu.GetCardsDetails(user.GameDeck.Cards);
                 var cardCount = cardDetails.CardsByRarityAndQuality;
                 cardCount.Add("max", user.GameDeck.MaxNumberOfCards);
@@ -445,7 +493,6 @@ namespace Sanakan.Api.Controllers
                     {"SC", user.ScCnt},
                 };
 
-                var newPvp = user.GameDeck.PvPStats.Where(x => x.Type == FightType.NewVersus).ToList();
                 var misc = new Dictionary<string, long>
                 {
                     {"upgraded",        user.Stats.UpgaredCards},
@@ -462,8 +509,8 @@ namespace Sanakan.Api.Controllers
                     {"premiumwaifu",    user.GameDeck.PremiumWaifu != 0 ? 1 : 0},
                     {"lottery",         user.Stats.LotteryTicketsUsed},
                     {"reversedkarma",   user.Stats.ReversedKarmaCnt},
-                    {"pvpplayed",       newPvp.Count},
-                    {"pvpwon",          newPvp.Count(x => x.Result == FightResult.Win)},
+                    {"pvpplayed",       pvp.Played},
+                    {"pvpwon",          pvp.Won},
                     {"pvpglobal",       user.GameDeck.GlobalPVPRank},
                     {"pvpseason",       user.IsPVPSeasonalRankActive(_time.Now()) ? user.GameDeck.SeasonalPVPRank : 0},
                     {"kccnt",           cardDetails.TotalKCount},
@@ -522,12 +569,211 @@ namespace Sanakan.Api.Controllers
             }
         }
 
+        /// <summary>
+        /// Pobiera dodatkowe statystyki gracza
+        /// </summary>
+        /// <param name="id">id użytkownika shindena</param>
+        /// <returns>statystyki</returns>
+        /// <response code="403">User on blacklist</response>
+        /// <response code="404">User not found</response>
+        [HttpGet("user/{id}/stats"), Authorize(Policy = "Site")]
+        public async Task<ActionResult<UserSiteStats>> GetUserSiteStatsAsync(ulong id)
+        {
+            using (var db = CreateDatabaseContext())
+            {
+                var user = await db.Users.AsQueryable().AsNoTracking().Where(x => id != 0 && x.Shinden == id)
+                    .Select(x => new { x.IsBlacklisted, x.Stats, Packs = x.GameDeck.BoosterPacks.Count() }).FirstOrDefaultAsync();
+
+                if (user == null)
+                {
+                    return "User not found".ToResponse(404);
+                }
+
+                if (user.IsBlacklisted)
+                {
+                    return "User on blacklist".ToResponse(403);
+                }
+
+                var stats = user.Stats ?? new UserStats();
+                return new UserSiteStats
+                {
+                    UnopenedBoosterPacks = user.Packs,
+                    CreatedCardsFromItems = stats.CreatedCardsFromItems,
+                    SlotMachineGames = stats.SlotMachineGames,
+                    IncomeInSc = stats.IncomeInSc,
+                    ScLost = stats.ScLost,
+                    RightAnswers = stats.RightAnswers,
+                    TotalAnswers = stats.TotalAnswers,
+                    TurnamentsWon = stats.TurnamentsWon,
+                };
+            }
+        }
+
+        /// <summary>
+        /// Pobiera liczniki postaci: liczbę kont Shindena z kartą postaci i liczbę publicznych list życzeń z postacią
+        /// </summary>
+        /// <remarks>
+        /// Lista jest posortowana po id postaci; następną stronę pobiera się z after równym ostatniemu zwróconemu id.
+        /// Wyniki są liczone raz na godzinę. Listy życzeń bot przelicza co noc o 4:00.
+        /// </remarks>
+        /// <param name="after">id postaci, po której zacząć (0 - od początku)</param>
+        /// <param name="count">liczba wpisów (od 1 do 10000)</param>
+        /// <returns>liczniki postaci</returns>
+        [HttpGet("characters/counts"), Authorize(Policy = "Site")]
+        public async Task<ActionResult<IEnumerable<CharacterCardCounts>>> GetCharacterCountsAsync([FromQuery] ulong after = 0, [FromQuery] int count = 1000)
+        {
+            using (var db = CreateDatabaseContext())
+            {
+                var expireTime = new MemoryCacheEntryOptions().SetAbsoluteExpiration(TimeSpan.FromHours(1));
+                var all = await QueryCache.GetOrLoadAsync(db, "character-counts", () => CountCharactersAsync(db), expireTime);
+
+                var limit = Math.Clamp(count, 1, MaxCharacterCountsPerRequest);
+                var start = FirstCharacterAfter(all, after);
+                return all.Skip(start).Take(limit).ToList();
+            }
+        }
+
+        private const int MaxCharacterCountsPerRequest = 10000;
+
+        private static int FirstCharacterAfter(List<CharacterCardCounts> sorted, ulong after)
+        {
+            int low = 0, high = sorted.Count;
+            while (low < high)
+            {
+                var mid = (low + high) / 2;
+                if (sorted[mid].CharacterId <= after) low = mid + 1;
+                else high = mid;
+            }
+            return low;
+        }
+
+        private static async Task<List<CharacterCardCounts>> CountCharactersAsync(Database.DatabaseContext db)
+        {
+            var owners = await (from card in db.Cards
+                                join user in db.Users on card.GameDeckId equals user.Id
+                                where user.Shinden != 0
+                                group card by card.Character into g
+                                select new { Character = g.Key, Owners = g.Select(x => x.GameDeckId).Distinct().Count() })
+                .AsNoTracking().ToListAsync();
+
+            var wishlists = await db.WishlistCountData.AsQueryable().AsNoTracking().Where(x => x.Count > 0 || x.ACount > 0)
+                .Select(x => new { x.Id, x.Count, x.ACount }).ToListAsync();
+
+            var counts = new Dictionary<ulong, CharacterCardCounts>();
+            CharacterCardCounts Of(ulong character)
+            {
+                if (!counts.TryGetValue(character, out var entry))
+                    counts.Add(character, entry = new CharacterCardCounts { CharacterId = character });
+                return entry;
+            }
+
+            foreach (var owner in owners.Where(x => x.Character != 0))
+                Of(owner.Character).Owners = owner.Owners;
+
+            foreach (var wish in wishlists.Where(x => x.Id != 0))
+            {
+                var entry = Of(wish.Id);
+                entry.Wishlists = wish.Count;
+                entry.ActiveWishlists = wish.ACount;
+            }
+
+            return counts.Values.OrderBy(x => x.CharacterId).ToList();
+        }
+
+        /// <summary>
+        /// Pobiera graczy, którzy czekają na następną kartę z karta+, a z days także tych, którzy wzięli ją w ostatnich dniach
+        /// </summary>
+        /// <remarks>
+        /// endsAt jest już skrócone za karty ultimate, tak jak liczy bot; takenAt to ostatnie wzięcie karty (bot pamięta tylko ostatnie).
+        /// Bez days (albo z days=0) na liście są tylko gracze, którzy teraz czekają.
+        /// onServer mówi, czy gracz jest na głównym serwerze; null, gdy bot nie ma jeszcze pełnej listy członków.
+        /// </remarks>
+        /// <param name="days">dodaje graczy, którzy wzięli kartę w ciągu tylu ostatnich dni (od 0 do 30)</param>
+        /// <returns>lista graczy z czasem, od kiedy mogą wziąć kartę</returns>
+        /// <response code="400">days outside 0-30</response>
+        [HttpGet("statuses/card"), Authorize(Policy = "Site")]
+        public async Task<ActionResult<IEnumerable<FreeCardStatus>>> GetFreeCardStatusesAsync([FromQuery] int days = 0)
+        {
+            if (days < 0 || days > MaxFreeCardStatusDays)
+                return $"Days must be between 0 and {MaxFreeCardStatusDays}".ToResponse(400);
+
+            using (var db = CreateDatabaseContext())
+            {
+                var now = _time.Now();
+                var takenSince = now.AddDays(-days);
+                var waitingSince = now.AddHours(-UserExtension.MaxFreeCardCooldownReductionHours);
+                var takenSinceEnd = takenSince.AddHours(UserExtension.FreeCardCooldownHours);
+                var earliest = days == 0 || waitingSince < takenSinceEnd ? waitingSince : takenSinceEnd;
+
+                var statuses = await (from status in db.TimeStatuses
+                                      join user in db.Users on status.UserId equals user.Id
+                                      where status.Type == StatusType.Card && status.EndsAt >= earliest && user.Shinden != 0
+                                      select new { user.Id, user.Shinden, status.EndsAt })
+                    .AsNoTracking().ToListAsync();
+
+                var ids = statuses.Select(x => x.Id).Distinct().ToList();
+                // same reason as in the ultimate cards query
+                var ultimate = true;
+                var ultimateCards = (await db.Cards.AsQueryable().AsNoTracking().Where(x => x.FromFigure == ultimate && ids.Contains(x.GameDeckId))
+                    .Select(x => new { x.GameDeckId, x.Quality, x.BorderOverflow }).ToListAsync())
+                    .ToLookup(x => x.GameDeckId, x => new Card { FromFigure = true, Quality = x.Quality, BorderOverflow = x.BorderOverflow });
+
+                var onServer = MainGuildMembers();
+                var result = new List<FreeCardStatus>();
+                foreach (var entry in statuses)
+                {
+                    var reduction = new GameDeck { Cards = ultimateCards[entry.Id].ToList() }.GetFreeCardCooldownReductionHours();
+                    var freeCard = new TimeStatus { Type = StatusType.Card, EndsAt = entry.EndsAt }.Sub(TimeSpan.FromHours(reduction));
+                    var takenAt = entry.EndsAt.AddHours(-UserExtension.FreeCardCooldownHours);
+                    if (!freeCard.IsActive(now) && (days == 0 || takenAt < takenSince))
+                        continue;
+
+                    result.Add(new FreeCardStatus
+                    {
+                        ShindenId = entry.Shinden,
+                        DiscordId = entry.Id,
+                        EndsAt = freeCard.EndsAt,
+                        TakenAt = takenAt,
+                        OnServer = onServer?.Invoke(entry.Id),
+                    });
+                }
+
+                return result;
+            }
+        }
+
+        private const int MaxFreeCardStatusDays = 30;
+
+        // null while the bot does not have the whole member list of the main guild, an absent member would look like one who left
+        protected virtual Func<ulong, bool> MainGuildMembers()
+        {
+            var guild = _client?.GetGuild(UserController.MainGuildId);
+            if (guild == null || !guild.HasAllMembers)
+                return null;
+
+            return id => guild.GetUser(id) != null;
+        }
+
         // Full rows of every card are the bulk of a profile load, so statistics are computed from narrow rows
         // and only the cards the profile shows are loaded whole. They replace their narrow copies in GameDeck.Cards.
+        public sealed class SiteProfilePvp
+        {
+            public long Played { get; init; }
+            public long Won { get; init; }
+        }
+
+        // the most active players have tens of thousands of fights, the profile only shows two counts
+        private static async Task<List<SiteProfilePvp>> CountSiteProfilePvpAsync(Database.DatabaseContext db, ulong deckId)
+        {
+            var counts = await db.CardPvPStats.AsQueryable().AsNoTracking().Where(x => x.GameDeckId == deckId && x.Type == FightType.NewVersus)
+                .GroupBy(x => x.Result).Select(x => new { x.Key, Count = x.LongCount() }).ToListAsync();
+            return new List<SiteProfilePvp> { new SiteProfilePvp { Played = counts.Sum(x => x.Count), Won = counts.Where(x => x.Key == FightResult.Win).Sum(x => x.Count) } };
+        }
+
         private async Task<List<User>> LoadSiteProfileUserAsync(Database.DatabaseContext db, ulong shindenId, ulong galleryTagId)
         {
             var users = await db.Users.AsQueryable().AsSplitQuery().Where(x => shindenId != 0 && x.Shinden == shindenId).Include(x => x.GameDeck).ThenInclude(x => x.Tags)
-                .Include(x => x.GameDeck).ThenInclude(x => x.PvPStats).Include(x => x.Stats).AsNoTracking().ToListAsync();
+                .Include(x => x.Stats).AsNoTracking().ToListAsync();
 
             var user = users.FirstOrDefault();
             if (user == null)
@@ -574,76 +820,88 @@ namespace Sanakan.Api.Controllers
         }
 
         /// <summary>
-        /// Zastępuje id postaci w kartach
-        /// </summary>
-        /// <param name="oldId">id postaci z bazy shindena, która została usunięta</param>
-        /// <param name="newId">id nowej postaci z bazy shindena</param>
-        /// <response code="500">New character ID is invalid!</response>
-        [HttpPost("character/repair/{oldId}/{newId}"), Authorize(Policy = "Site")]
-        public async Task<IActionResult> RepairCardsAsync(ulong oldId, ulong newId)
-        {
-            var response = await _shClient.GetCharacterInfoAsync(newId);
-            if (!response.IsSuccessStatusCode())
-            {
-                return "New character ID is invalid!".ToResponse(500);
-            }
-
-            var exe = new Executable($"api-repair oc{oldId} c{newId}", new Func<Task>(async () =>
-            {
-                using (var db = new Database.DatabaseContext(_config))
-                {
-                    var userRelease = new List<string>();
-                    var cards = await db.Cards.AsQueryable().Where(x => x.Character == oldId).ToListAsync();
-
-                    foreach (var card in cards)
-                    {
-                        card.Character = newId;
-                        userRelease.Add(CacheTags.User(card.GameDeckId));
-                    }
-
-                    await db.SaveChangesAsync();
-
-                    QueryCache.ExpireTag(userRelease.ToArray());
-                }
-            }), 0, Priority.High);
-
-            if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-            {
-                return "Command queue is full".ToResponse(503);
-            }
-
-            return "Success".ToResponse(200);
-        }
-
-        /// <summary>
-        /// Podmienia dane na karcie danej postaci
+        /// Synchronizuje karty postaci z jej aktualnymi danymi na Shindenie: id postaci, obrazek (pusty, gdy postać go nie ma)
+        /// i nazwę; tytuł serii zostaje bez zmian
         /// </summary>
         /// <param name="id">id postaci z bazy shindena</param>
-        /// <param name="newData">nowe dane karty</param>
-        [HttpPost("cards/character/{id}/update"), Authorize(Policy = "Site")]
-        public async Task<IActionResult> UpdateCardInfoAsync(ulong id, [FromBody]Models.CharacterCardInfoUpdate newData)
+        /// <param name="from">id usuniętej postaci, której karty przechodzą na postać {id} (0 - nic nie przenosimy)</param>
+        /// <param name="overrides">opcjonalne dane podane ręcznie, mają pierwszeństwo przed danymi z Shindena; tytuł serii zmienia się tylko tak</param>
+        /// <response code="400">from is the same as id</response>
+        /// <response code="404">Character not found (and no data given by hand)</response>
+        /// <response code="503">Shinden did not answer or the command queue is full, retry after the Retry-After header</response>
+        [HttpPost("character/{id}/sync"), Authorize(Policy = "Site")]
+        public async Task<IActionResult> SyncCharacterCardsAsync(ulong id, [FromQuery] ulong from = 0,
+            [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] Models.CharacterCardInfoUpdate overrides = null)
         {
-            var exe = new Executable($"update cards-{id} img", new Func<Task>(async () =>
+            if (from == id)
+                return "The character to move cards from is the same as the target one!".ToResponse(400);
+
+            // an empty object ({}) is no data given by hand, so a Shinden failure is still reported
+            if (overrides != null && overrides.ImageUrl == null && overrides.CharacterName == null && overrides.CardSeriesTitle == null)
+                overrides = null;
+
+            // a cut url would not work, a too long name or title is cut by the card
+            if (overrides?.ImageUrl?.Length > Card.TextMaxLength)
+                return $"Image url can have at most {Card.TextMaxLength} characters!".ToResponse(400);
+
+            var setImage = false;
+            string image = null, name = null;
+            Response<ShindenCompat.Models.ICharacterInfo> response = null;
+            try
+            {
+                response = await _shClient.GetCharacterInfoAsync(id);
+            }
+            catch (ShindenException) { }
+
+            if (response?.IsSuccessStatusCode() == true)
+            {
+                setImage = true;
+                image = response.Body.HasImage ? response.Body.PictureUrl : null;
+                name = response.Body.ToString();
+            }
+            else if (overrides == null)
+            {
+                if (response?.Code == System.Net.HttpStatusCode.NotFound)
+                    return "Character not found!".ToResponse(404);
+
+                // a limit, an outage or a timeout on Shinden, the site retries later; Shinden's own wait when it gave one
+                var wait = response?.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero ? (int)Math.Ceiling(retryAfter.TotalSeconds) : 60;
+                Response.Headers["Retry-After"] = wait.ToString();
+                return "Shinden is not available, try again later!".ToResponse(503);
+            }
+
+            if (overrides?.ImageUrl != null)
+            {
+                setImage = true;
+                image = overrides.ImageUrl;
+            }
+            name = overrides?.CharacterName ?? name;
+            var title = overrides?.CardSeriesTitle;
+
+            var exe = new Executable($"sync cards-{id}{(from != 0 ? $" from {from}" : "")}", new Func<Task>(async () =>
             {
                 using (var db = new Database.DatabaseContext(_config))
                 {
                     var userRelease = new List<string>();
-                    var cards = await db.Cards.AsQueryable().Where(x => x.Character == id).ToListAsync();
+                    var cards = await db.Cards.AsQueryable().Where(x => x.Character == id || (from != 0 && x.Character == from)).ToListAsync();
 
                     foreach (var card in cards)
                     {
-                        if (newData?.ImageUrl != null)
-                            card.Image = newData.ImageUrl;
+                        var newImage = setImage ? image : card.Image;
+                        var newName = name ?? card.Name;
+                        var newTitle = title ?? card.Title;
+                        // the saved card pictures stay when nothing they show has changed
+                        if (card.Character == id && card.Image == newImage && card.Name == newName && card.Title == newTitle)
+                            continue;
 
-                        if (newData?.CharacterName != null)
-                            card.Name = newData.CharacterName;
-
-                        if (newData?.CardSeriesTitle != null)
-                            card.Title = newData.CardSeriesTitle;
+                        card.Character = id;
+                        card.Image = newImage;
+                        card.Name = newName;
+                        card.Title = newTitle;
 
                         try
                         {
-                            _waifu.DeleteCardImageIfExist(card);
+                            _waifu.DeleteCardImageIfExist(card, false);
                         }
                         catch (Exception) { }
 
@@ -657,65 +915,9 @@ namespace Sanakan.Api.Controllers
             }), 0, Priority.High);
 
             if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-            {
-                return "Command queue is full".ToResponse(503);
-            }
+                return ApiResponses.QueueFull(Response);
 
             return "Started!".ToResponse(200);
-        }
-
-        /// <summary>
-        /// Generuje na nowo karty danej postaci
-        /// </summary>
-        /// <param name="id">id postaci z bazy shindena</param>
-        /// <response code="404">Character not found</response>
-        /// <response code="405">Image in character date not found</response>
-        [HttpPost("users/make/character/{id}"), Authorize(Policy = "Site")]
-        public async Task<IActionResult> GenerateCharacterCardAsync(ulong id)
-        {
-            var response = await _shClient.GetCharacterInfoAsync(id);
-            if (!response.IsSuccessStatusCode())
-            {
-                return "Character not found!".ToResponse(404);
-            }
-
-            if (!response.Body.HasImage)
-            {
-                return "There is no character image!".ToResponse(405);
-            }
-
-            var exe = new Executable($"update cards-{id}", new Func<Task>(async () =>
-                {
-                    using (var db = new Database.DatabaseContext(_config))
-                    {
-                        var userRelease = new List<string>();
-                        var cards = await db.Cards.AsQueryable().Where(x => x.Character == id).ToListAsync();
-
-                        foreach (var card in cards)
-                        {
-                            card.Image = response.Body.PictureUrl;
-
-                            try
-                            {
-                                _waifu.DeleteCardImageIfExist(card);
-                            }
-                            catch (Exception) { }
-
-                            userRelease.Add(CacheTags.User(card.GameDeckId));
-                        }
-
-                        await db.SaveChangesAsync();
-
-                        QueryCache.ExpireTag(userRelease.ToArray());
-                    }
-                }));
-
-                if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                {
-                    return "Command queue is full".ToResponse(503);
-                }
-
-                return "Started!".ToResponse(200);
         }
 
         /// <summary>
@@ -728,7 +930,7 @@ namespace Sanakan.Api.Controllers
         {
             using (var db = new Database.DatabaseContext(_config))
             {
-                var user = await db.GetCachedFullUserAsync(id);
+                var user = await db.GetWishlistOwnerAsync(id);
                 return await GetCardsFormWishlistAsync(user, db);
             }
         }
@@ -743,7 +945,7 @@ namespace Sanakan.Api.Controllers
         {
             using (var db = new Database.DatabaseContext(_config))
             {
-                var user = await db.GetCachedFullUserByShindenIdAsync(id);
+                var user = await db.GetWishlistOwnerByShindenIdAsync(id);
                 return await GetCardsFormWishlistAsync(user, db);
             }
         }
@@ -765,19 +967,26 @@ namespace Sanakan.Api.Controllers
         /// Wymusza na bocie wygenerowanie obrazka jeśli nie istnieje
         /// </summary>
         /// <param name="id">id karty (wid)</param>
-        /// <response code="403">Card already exist</response>
+        /// <param name="type">zwracany obrazek: Normal (ze statystykami) lub Profile (bez statystyk); Small daje to samo co Normal</param>
+        /// <response code="302">Card already exist, the image is on the CDN</response>
         /// <response code="404">Card not found</response>
         /// <response code="500">Card not generated</response>
+        /// <response code="503">Card is still being generated, try again after Retry-After seconds</response>
         [HttpGet("card/{id}"), AllowAnonymous]
-        public async Task<IActionResult> GetCardAsync(ulong id)
+        public async Task<IActionResult> GetCardAsync(ulong id, [FromQuery] CardImageType type = CardImageType.Normal)
         {
-            bool miniature = System.IO.File.Exists($"{Services.Dir.CardsMiniatures}/{id}.webp") || System.IO.File.Exists($"{Services.Dir.CardsMiniatures}/{id}.gif");
+            if (type == CardImageType.Small)
+                type = CardImageType.Normal;
+
             bool normal = System.IO.File.Exists($"{Services.Dir.Cards}/{id}.webp") || System.IO.File.Exists($"{Services.Dir.Cards}/{id}.gif");
             bool profile = System.IO.File.Exists($"{Services.Dir.CardsInProfiles}/{id}.webp") || System.IO.File.Exists($"{Services.Dir.CardsInProfiles}/{id}.gif");
 
-            if (miniature && normal && profile)
+            if (normal && profile)
             {
-                return "Card already exist!".ToResponse(403);
+                var dir = type == CardImageType.Profile ? Services.Dir.CardsInProfiles : Services.Dir.Cards;
+                // cards drawn long ago may still have only a gif
+                var ext = System.IO.File.Exists($"{dir}/{id}.webp") ? "webp" : "gif";
+                return Redirect(Models.CardFinalView.GetCardImageInShindenUrl(id, ext, type));
             }
 
             using (var db = new Database.DatabaseContext(_config))
@@ -788,11 +997,21 @@ namespace Sanakan.Api.Controllers
                     return "Card not found!".ToResponse(404);
                 }
 
-                var cardImage = await _waifu.GenerateAndSaveCardAsync(card, CardImageType.Normal, true);
+                var cardImage = await _waifu.GetCardImageAsync(card, type, CardImageWait);
+                if (cardImage == null)
+                {
+                    Response.Headers["Retry-After"] = CardImageRetryAfter;
+                    return "Card is being generated, try again later!".ToResponse(503);
+                }
+
                 if (!System.IO.File.Exists(cardImage))
                 {
                     return "Card not generated!".ToResponse(500);
                 }
+
+                // drawn without its picture for now, a cache must not keep it
+                if (Services.Dir.IsTemporary(cardImage))
+                    Response.Headers.CacheControl = "no-store";
 
                 return CardImageFile(cardImage);
             }
@@ -801,117 +1020,86 @@ namespace Sanakan.Api.Controllers
         /// <summary>
         /// Daje użytkownikowi pakiety kart
         /// </summary>
+        /// <remarks>
+        /// Odpowiedź przychodzi dopiero po zapisie pakietów, a powtórka z tym samym Idempotency-Key w ciągu 48 h
+        /// nie dodaje ich ponownie (nagłówek Idempotent-Replayed: true). Zapamiętywany jest tylko sukces.
+        /// </remarks>
         /// <param name="id">id użytkownika discorda</param>
         /// <param name="boosterPacks">model pakietu</param>
-        /// <returns>użytkownik bota</returns>
+        /// <param name="idempotencyKey">wymagany unikalny klucz odbioru (do 64 znaków ASCII)</param>
+        /// <response code="400">Model is Invalid / missing or invalid Idempotency-Key</response>
         /// <response code="404">User/Season not found</response>
-        /// <response code="500">Model is Invalid</response>
-        /// <response code="503">Command queue is full / Can't connect to shinden</response>
+        /// <response code="409">Request with this Idempotency-Key is in progress</response>
+        /// <response code="422">Idempotency-Key was used with a different request</response>
+        /// <response code="500">Boosterpack not added</response>
+        /// <response code="503">Command queue is full / Can't connect to shinden, retry after the Retry-After header</response>
+        /// <response code="504">Command timed out, boosterpacks will still be added</response>
         [HttpPost("discord/{id}/boosterpack"), Authorize(Policy = "Site")]
-        public async Task<IActionResult> GiveUserAPacksAsync(ulong id, [FromBody]List<Models.CardBoosterPack> boosterPacks)
+        public async Task<IActionResult> GiveUserAPacksAsync(ulong id, [FromBody]List<Models.CardBoosterPack> boosterPacks,
+            [FromHeader(Name = Services.Idempotency.KeyHeader)] string idempotencyKey = null)
         {
+            var invalidKey = ValidateRequiredKey(idempotencyKey);
+            if (invalidKey != null) return invalidKey;
+
             var (invalid, packs) = await GetBoosterPacksAsync(boosterPacks);
             if (invalid != null) return invalid;
 
-            using (var db = new Database.DatabaseContext(_config))
-            {
-                var user = await db.GetCachedFullUserAsync(id);
-                if (user == null)
-                {
-                    return "User not found!".ToResponse(404);
-                }
+            return (await GiveUserAPacksOnceAsync<object>(DiscordPacksIdempotencyScope, id, boosterPacks, packs, idempotencyKey,
+                db => db.Users.AsQueryable().AsNoTracking().FirstOrDefaultAsync(x => x.Id == id),
+                _ => "Boosterpack added!".ToResponse(200))).Result;
+        }
 
-                var exe = new Executable($"api-packet u{id}", new Func<Task>(async () =>
-                {
-                    using (var dbs = new Database.DatabaseContext(_config))
-                    {
-                        var botUser = await dbs.GetUserOrCreateSimpleAsync(id);
-                        AddBoosterPacks(dbs, botUser, packs);
+        public const string NoSpaceCode = "no_space";
+        public const string PackOpenedCode = "pack_opened";
 
-                        await dbs.SaveChangesAsync();
+        private static ObjectResult NoSpace() => ApiResponses.Conflict(NoSpaceCode, "User has no space left in deck!");
 
-                        QueryCache.ExpireTag(new string[] { CacheTags.User(botUser.Id) });
-                    }
-                }), id);
-
-                if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                {
-                    return "Command queue is full".ToResponse(503);
-                }
-
-                return "Boosterpack added!".ToResponse(200);
-            }
+        private static ObjectResult ValidateRequiredKey(string key)
+        {
+            if (key == null)
+                return ApiResponses.KeyRequired();
+            return Services.Idempotency.IsValidKey(key) ? null : "Invalid Idempotency-Key".ToResponse(400);
         }
 
         /// <summary>
         /// Daje użytkownikowi pakiety kart
         /// </summary>
         /// <remarks>
-        /// Z nagłówkiem Idempotency-Key odpowiedź przychodzi dopiero po zapisie pakietów, a powtórka z tym samym kluczem
-        /// w ciągu 48 h nie dodaje ich ponownie (nagłówek Idempotent-Replayed: true). Zapamiętywany jest tylko sukces.
+        /// Odpowiedź przychodzi dopiero po zapisie pakietów, a powtórka z tym samym Idempotency-Key w ciągu 48 h
+        /// nie dodaje ich ponownie (nagłówek Idempotent-Replayed: true). Zapamiętywany jest tylko sukces.
         /// </remarks>
         /// <param name="id">id użytkownika shindena</param>
         /// <param name="boosterPacks">model pakietu</param>
-        /// <param name="idempotencyKey">unikalny klucz odbioru (do 64 znaków ASCII)</param>
+        /// <param name="idempotencyKey">wymagany unikalny klucz odbioru (do 64 znaków ASCII)</param>
         /// <returns>użytkownik bota</returns>
-        /// <response code="400">Invalid Idempotency-Key</response>
+        /// <response code="400">Model is Invalid / missing or invalid Idempotency-Key</response>
         /// <response code="404">User/Season not found</response>
         /// <response code="409">Request with this Idempotency-Key is in progress</response>
         /// <response code="422">Idempotency-Key was used with a different request</response>
-        /// <response code="500">Model is Invalid</response>
-        /// <response code="503">Command queue is full / Can't connect to shinden</response>
+        /// <response code="500">Boosterpack not added</response>
+        /// <response code="503">Command queue is full / Can't connect to shinden, retry after the Retry-After header</response>
         /// <response code="504">Command timed out, boosterpacks will still be added</response>
         [HttpPost("shinden/{id}/boosterpack"), Authorize(Policy = "Site")]
         public async Task<ActionResult<UserWithToken>> GiveShindenUserAPacksAsync(ulong id, [FromBody]List<Models.CardBoosterPack> boosterPacks,
             [FromHeader(Name = Services.Idempotency.KeyHeader)] string idempotencyKey = null)
         {
-            if (idempotencyKey != null && !Services.Idempotency.IsValidKey(idempotencyKey))
-                return "Invalid Idempotency-Key".ToResponse(400);
+            var invalidKey = ValidateRequiredKey(idempotencyKey);
+            if (invalidKey != null) return invalidKey;
 
             var (invalid, packs) = await GetBoosterPacksAsync(boosterPacks);
             if (invalid != null) return invalid;
 
-            if (idempotencyKey != null)
-                return await GiveShindenUserAPacksOnceAsync(id, boosterPacks, packs, idempotencyKey);
-
-            using (var db = CreateDatabaseContext())
-            {
-                var user = await db.GetCachedFullUserByShindenIdAsync(id);
-                if (user == null)
-                {
-                    return "User not found!".ToResponse(404);
-                }
-
-                var discordId = user.Id;
-                var exe = new Executable($"api-packet u{discordId}", new Func<Task>(async () =>
-                {
-                    using (var dbs = CreateDatabaseContext())
-                    {
-                        var botUser = await dbs.GetUserOrCreateSimpleAsync(discordId);
-                        AddBoosterPacks(dbs, botUser, packs);
-
-                        await dbs.SaveChangesAsync();
-
-                        QueryCache.ExpireTag(new string[] { CacheTags.User(botUser.Id) });
-                    }
-                }), user.Id);
-
-                if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                {
-                    return "Command queue is full".ToResponse(503);
-                }
-
-                return ShindenPacksResponse(user);
-            }
+            return await GiveUserAPacksOnceAsync<UserWithToken>(ShindenPacksIdempotencyScope, id, boosterPacks, packs, idempotencyKey,
+                db => db.GetUserWithDeckByShindenIdAsync(id), user => ShindenPacksResponse(user));
         }
 
         // Any error response means nothing was saved, so only a success is remembered under the key.
-        private async Task<ActionResult<UserWithToken>> GiveShindenUserAPacksOnceAsync(ulong id, List<Models.CardBoosterPack> request,
-            List<BoosterPack> packs, string key)
+        private async Task<ActionResult<T>> GiveUserAPacksOnceAsync<T>(string scope, ulong id, List<Models.CardBoosterPack> request,
+            List<BoosterPack> packs, string key, Func<Database.DatabaseContext, Task<User>> findUser, Func<User, ActionResult<T>> success)
         {
             var record = new IdempotencyRecord
             {
-                Scope = ShindenPacksIdempotencyScope,
+                Scope = scope,
                 Key = key,
                 OwnerId = id,
                 RequestHash = Services.Idempotency.Hash(request),
@@ -938,10 +1126,10 @@ namespace Sanakan.Api.Controllers
                             return IdempotencyKeyReused();
 
                         Response.Headers[Services.Idempotency.ReplayedHeader] = "true";
-                        return ShindenPacksResponse(await db.GetCachedFullUserByShindenIdAsync(id));
+                        return success(await findUser(db));
                     }
 
-                    var user = await db.GetCachedFullUserByShindenIdAsync(id);
+                    var user = await findUser(db);
                     if (user == null)
                     {
                         return "User not found!".ToResponse(404);
@@ -955,7 +1143,7 @@ namespace Sanakan.Api.Controllers
                         {
                             using (var dbs = CreateDatabaseContext())
                             {
-                                var botUser = await dbs.GetUserOrCreateSimpleAsync(discordId);
+                                var botUser = await dbs.GetUserOrCreateSimpleAsync(discordId, _time);
                                 AddBoosterPacks(dbs, botUser, packs);
 
                                 dbs.IdempotencyRecords.Add(record);
@@ -974,9 +1162,7 @@ namespace Sanakan.Api.Controllers
                     }), discordId);
 
                     if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                    {
-                        return "Command queue is full".ToResponse(503);
-                    }
+                        return ApiResponses.QueueFull(Response);
                     handedOff = true;
 
                     try
@@ -990,7 +1176,7 @@ namespace Sanakan.Api.Controllers
                             return "Boosterpack not added".ToResponse(500);
                     }
 
-                    return ShindenPacksResponse(user);
+                    return success(user);
                 }
             }
             finally
@@ -1024,87 +1210,34 @@ namespace Sanakan.Api.Controllers
         /// Otwiera pakiety i dodaje użytkownikowi karty wylosowane z nich
         /// </summary>
         /// <remarks>
-        /// Z nagłówkiem Idempotency-Key od razu zwraca 202 ze stanem pending, a losowanie idzie w tle - wynik pod
-        /// GET shinden/{id}/boosterpack/open/{key}. Powtórka z tym samym kluczem w ciągu 48 h nie losuje ponownie, tylko
-        /// zwraca bieżący stan (nagłówek Idempotent-Replayed: true). Karty są dodawane wszystkie albo żadna.
+        /// Od razu zwraca 202 ze stanem pending, a losowanie idzie w tle - wynik pod GET shinden/{id}/boosterpack/open/{key}.
+        /// Powtórka z tym samym Idempotency-Key w ciągu 48 h nie losuje ponownie, tylko zwraca bieżący stan
+        /// (nagłówek Idempotent-Replayed: true). Karty są dodawane wszystkie albo żadna.
         /// </remarks>
         /// <param name="id">id użytkownika shindena</param>
         /// <param name="boosterPacks">model pakietu</param>
-        /// <param name="idempotencyKey">unikalny klucz odbioru (do 64 znaków ASCII)</param>
-        /// <returns>karty</returns>
-        /// <response code="202">Opening started or still in progress (with Idempotency-Key)</response>
-        /// <response code="400">Invalid Idempotency-Key</response>
+        /// <param name="idempotencyKey">wymagany unikalny klucz odbioru (do 64 znaków ASCII)</param>
+        /// <returns>stan otwierania</returns>
+        /// <response code="200">Already done under this key (state done with the cards)</response>
+        /// <response code="202">Opening started or still in progress</response>
+        /// <response code="400">Model/Data is Invalid / missing or invalid Idempotency-Key</response>
         /// <response code="404">User/Season not found</response>
-        /// <response code="406">User has no space</response>
+        /// <response code="409">Pole code: no_space - the user has no space left in deck</response>
         /// <response code="422">Idempotency-Key was used with a different request</response>
-        /// <response code="500">Model/Data is Invalid</response>
-        /// <response code="503">Command queue is full / Can't connect to shinden</response>
+        /// <response code="503">Can't connect to shinden, retry after the Retry-After header</response>
         [HttpPost("shinden/{id}/boosterpack/open"), Authorize(Policy = "Site")]
         [ProducesResponseType(typeof(BoosterPackOpenStatus), 202)]
-        public async Task<ActionResult<List<Card>>> GiveShindenUserAPacksAndOpenAsync(ulong id, [FromBody]List<Models.CardBoosterPack> boosterPacks,
+        public async Task<ActionResult<BoosterPackOpenStatus>> GiveShindenUserAPacksAndOpenAsync(ulong id, [FromBody]List<Models.CardBoosterPack> boosterPacks,
             [FromHeader(Name = Services.Idempotency.KeyHeader)] string idempotencyKey = null)
         {
             var timer = System.Diagnostics.Stopwatch.StartNew();
-            if (idempotencyKey != null && !Services.Idempotency.IsValidKey(idempotencyKey))
-                return "Invalid Idempotency-Key".ToResponse(400);
+            var invalidKey = ValidateRequiredKey(idempotencyKey);
+            if (invalidKey != null) return invalidKey;
 
             var (invalid, packs) = await GetBoosterPacksAsync(boosterPacks);
             if (invalid != null) return invalid;
 
-            if (idempotencyKey != null)
-                return await OpenShindenUserPacksOnceAsync(id, boosterPacks, packs, idempotencyKey, timer);
-
-            ulong discordId = 0;
-            CharacterPoolType poolType = CharacterPoolType.Anime;
-            using (var db = CreateDatabaseContext())
-            {
-                var bUser = await db.Users.AsQueryable().Where(x => id != 0 && x.Shinden == id).Include(x => x.GameDeck).ThenInclude(x => x.Cards).AsNoTracking().AsSplitQuery().FirstOrDefaultAsync();
-                if (bUser == null)
-                {
-                    return "User not found".ToResponse(404);
-                }
-                if (bUser.GameDeck.Cards.Count + packs.Sum(x => (long)x.CardCnt) > bUser.GameDeck.MaxNumberOfCards)
-                {
-                    return "User has no space left in deck".ToResponse(406);
-                }
-                discordId = bUser.Id;
-                poolType = bUser.PoolType;
-            }
-
-            var drawStart = timer.ElapsedMilliseconds;
-            var cards = await DrawCardsAsync(packs, poolType);
-            if (cards == null)
-            {
-                return "Can't connect to shinden!".ToResponse(503);
-            }
-            var drawMs = timer.ElapsedMilliseconds - drawStart;
-
-            var exe = new Executable($"api-packet-open u{discordId}", new Func<Task>(async () =>
-            {
-                using (var db = CreateDatabaseContext())
-                {
-                    var botUser = await db.GetUserOrCreateSimpleAsync(discordId);
-
-                    botUser.Stats.OpenedBoosterPacks += packs.Count;
-
-                    await UpdateWishlistCountAsync(db, cards, botUser);
-
-                    await db.SaveChangesAsync();
-
-                    QueryCache.ExpireTag(new string[] { CacheTags.User(botUser.Id) });
-                }
-            }), discordId);
-
-            if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-            {
-                return "Command queue is full".ToResponse(503);
-            }
-
-            if (!await exe.WaitAsync(Executable.ApiMaxWait))
-                return "Command timed out".ToResponse(504);
-
-            _logger?.Log($"API: opened {packs.Count} packs ({cards.Count} cards) s{id} u{discordId} in {timer.ElapsedMilliseconds}ms (draw {drawMs}ms)");
-            return cards;
+            return await OpenShindenUserPacksOnceAsync(id, boosterPacks, packs, idempotencyKey, timer);
         }
 
         /// <summary>
@@ -1144,7 +1277,7 @@ namespace Sanakan.Api.Controllers
         }
 
         // Cards are drawn and saved in the background; under the key only a complete grant is ever stored.
-        private async Task<ActionResult<List<Card>>> OpenShindenUserPacksOnceAsync(ulong id, List<Models.CardBoosterPack> request,
+        private async Task<ActionResult<BoosterPackOpenStatus>> OpenShindenUserPacksOnceAsync(ulong id, List<Models.CardBoosterPack> request,
             List<BoosterPack> packs, string key, System.Diagnostics.Stopwatch timer)
         {
             var record = new IdempotencyRecord
@@ -1191,7 +1324,7 @@ namespace Sanakan.Api.Controllers
                     }
                     if (bUser.Cards + packs.Sum(x => (long)x.CardCnt) > bUser.MaxNumberOfCards)
                     {
-                        return "User has no space left in deck".ToResponse(406);
+                        return NoSpace();
                     }
                     discordId = bUser.Id;
                     poolType = bUser.PoolType;
@@ -1234,7 +1367,7 @@ namespace Sanakan.Api.Controllers
                     {
                         using (var db = CreateDatabaseContext())
                         {
-                            var botUser = await db.GetUserOrCreateSimpleAsync(discordId);
+                            var botUser = await db.GetUserOrCreateSimpleAsync(discordId, _time);
                             if (await CountCardsAsync(db, discordId) + cards.Count > botUser.GameDeck.MaxNumberOfCards)
                             {
                                 Services.Idempotency.Fail(record, BoosterPackOpenStatus.NoSpace);
@@ -1321,72 +1454,110 @@ namespace Sanakan.Api.Controllers
         /// <summary>
         /// Otwiera pakiet użytkownika (wymagany Bearer od użytkownika)
         /// </summary>
+        /// <remarks>
+        /// Numer pakietu odnosi się do listy pakietów w chwili żądania; po otwarciu kolejne pakiety zmieniają numery.
+        /// Powtórka z tym samym Idempotency-Key w ciągu 48 h nie otwiera kolejnego pakietu, tylko zwraca karty z pierwszego
+        /// otwarcia (nagłówek Idempotent-Replayed: true).
+        /// </remarks>
         /// <param name="packNumber">numer pakietu</param>
+        /// <param name="idempotencyKey">wymagany unikalny klucz otwarcia (do 64 znaków ASCII)</param>
+        /// <response code="400">Missing or invalid Idempotency-Key</response>
         /// <response code="403">The appropriate claim was not found</response>
-        /// <response code="404">User not found</response>
-        /// <response code="406">User has no space</response>
-        /// <response code="409">Boosterpack already opened</response>
-        /// <response code="503">Command queue is full / Can't connect to shinden</response>
+        /// <response code="404">User not found / Boosterpack not found</response>
+        /// <response code="409">Pole code: no_space albo pack_opened; bez pola code - żądanie z tym kluczem jest w trakcie</response>
+        /// <response code="422">Idempotency-Key was used with a different request</response>
+        /// <response code="500">Boosterpack not opened</response>
+        /// <response code="503">Command queue is full / Can't connect to shinden, retry after the Retry-After header</response>
+        /// <response code="504">Command timed out, the pack may still be opened - retry with the same key</response>
         [HttpPost("boosterpack/open/{packNumber}"), Authorize(Policy = "Player")]
-        public async Task<ActionResult<List<Card>>> OpenAPackAsync(int packNumber)
+        public async Task<ActionResult<List<Card>>> OpenAPackAsync(int packNumber,
+            [FromHeader(Name = Services.Idempotency.KeyHeader)] string idempotencyKey = null)
         {
             var timer = System.Diagnostics.Stopwatch.StartNew();
-            var currUser = ControllerContext.HttpContext.User;
-            if (currUser.HasClaim(x => x.Type == "DiscordId"))
+            if (!TryGetDiscordId(out var discordId))
+                return "The appropriate claim was not found".ToResponse(403);
+
+            var invalidKey = ValidateRequiredKey(idempotencyKey);
+            if (invalidKey != null) return invalidKey;
+
+            var record = new IdempotencyRecord
             {
-                if (ulong.TryParse(currUser.Claims.First(x => x.Type == "DiscordId").Value, out var discordId))
+                Scope = PlayerOpenIdempotencyScope,
+                Key = idempotencyKey,
+                OwnerId = discordId,
+                RequestHash = Services.Idempotency.Hash(packNumber),
+                CreatedAt = _time.Now(),
+            };
+
+            var running = Services.Idempotency.TryBegin(record);
+            if (running != null)
+            {
+                return Services.Idempotency.SameRequest(running, record)
+                    ? "Request with this Idempotency-Key is in progress".ToResponse(409)
+                    : IdempotencyKeyReused();
+            }
+
+            var handedOff = false;
+            try
+            {
+                ulong packId;
+                long drawMs;
+                List<Card> opened;
+                using (var db = CreateDatabaseContext())
                 {
-                    ulong packId = 0;
-                    long drawMs = 0;
-                    var opened = new List<Card>();
-                    using (var db = new Database.DatabaseContext(_config))
+                    var done = await Services.Idempotency.FindAsync(db, record.Scope, record.Key, record.CreatedAt);
+                    if (done != null)
                     {
-                        var botUserCh = await db.GetCachedFullUserAsync(discordId);
-                        if (botUserCh == null)
-                        {
-                            return "User not found!".ToResponse(404);
-                        }
+                        if (!Services.Idempotency.SameRequest(done, record))
+                            return IdempotencyKeyReused();
 
-                        var packs = Waifu.OrderPacksForNumbering(botUserCh.GameDeck.BoosterPacks);
-                        if (packs.Count < packNumber || packNumber <= 0)
-                        {
-                            return "Boosterpack not found!".ToResponse(404);
-                        }
-
-                        var packCh = packs[packNumber - 1];
-                        if (botUserCh.GameDeck.Cards.Count + packCh.CardCnt > botUserCh.GameDeck.MaxNumberOfCards)
-                        {
-                            return "User has no space left in deck!".ToResponse(406);
-                        }
-
-                        var drawStart = timer.ElapsedMilliseconds;
-                        opened = await _waifu.OpenBoosterPackAsync(null, packCh, botUserCh.PoolType);
-                        if (opened.Count < packCh.CardCnt)
-                        {
-                            return "Can't connect to shinden!".ToResponse(503);
-                        }
-                        drawMs = timer.ElapsedMilliseconds - drawStart;
-                        packId = packCh.Id;
+                        Response.Headers[Services.Idempotency.ReplayedHeader] = "true";
+                        return (await OpenDoneStatusAsync(db, done)).Cards;
                     }
 
-                    ObjectResult error = null;
-                    var cards = new List<Card>();
-                    var exe = new Executable($"api-packet-open u{discordId}", new Func<Task>(async () =>
+                    var botUserCh = await db.Users.AsQueryable().Where(x => x.Id == discordId).Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks)
+                        .AsNoTracking().AsSplitQuery().FirstOrDefaultAsync();
+                    if (botUserCh == null)
+                        return "User not found!".ToResponse(404);
+
+                    var packs = Waifu.OrderPacksForNumbering(botUserCh.GameDeck.BoosterPacks);
+                    if (packs.Count < packNumber || packNumber <= 0)
+                        return "Boosterpack not found!".ToResponse(404);
+
+                    var packCh = packs[packNumber - 1];
+                    if (await CountCardsAsync(db, discordId) + packCh.CardCnt > botUserCh.GameDeck.MaxNumberOfCards)
+                        return NoSpace();
+
+                    var drawStart = timer.ElapsedMilliseconds;
+                    opened = await _waifu.OpenBoosterPackAsync(null, packCh, botUserCh.PoolType);
+                    if (opened.Count < packCh.CardCnt)
+                        return ApiResponses.ShindenUnavailable(Response);
+
+                    drawMs = timer.ElapsedMilliseconds - drawStart;
+                    packId = packCh.Id;
+                }
+
+                ObjectResult error = null;
+                List<Card> cards = null;
+                var committed = false;
+                var exe = new Executable($"api-packet-open u{discordId}", new Func<Task>(async () =>
+                {
+                    try
                     {
-                        using (var db = new Database.DatabaseContext(_config))
+                        using (var db = CreateDatabaseContext())
                         {
-                            var botUser = await db.GetUserOrCreateSimpleAsync(discordId);
+                            var botUser = await db.GetUserOrCreateSimpleAsync(discordId, _time);
                             var pack = await db.BoosterPacks.AsQueryable().Where(x => x.Id == packId && x.GameDeckId == discordId)
-                                .Include(x => x.Characters).Include(x => x.RarityExcludedFromPack).AsSplitQuery().FirstOrDefaultAsync();
+                                .FirstOrDefaultAsync();
                             if (pack == null)
                             {
-                                error = "Boosterpack already opened!".ToResponse(409);
+                                error = ApiResponses.Conflict(PackOpenedCode, "Boosterpack already opened!");
                                 return;
                             }
 
                             if (await CountCardsAsync(db, discordId) + opened.Count > botUser.GameDeck.MaxNumberOfCards)
                             {
-                                error = "User has no space left in deck!".ToResponse(406);
+                                error = NoSpace();
                                 return;
                             }
 
@@ -1403,99 +1574,180 @@ namespace Sanakan.Api.Controllers
 
                             await UpdateWishlistCountAsync(db, opened, botUser);
 
+                            db.IdempotencyRecords.Add(record);
                             await db.SaveChangesAsync();
+                            committed = true;
+                            cards = opened;
 
                             QueryCache.ExpireTag(new string[] { CacheTags.User(botUser.Id) });
-                            cards = opened;
+
+                            // card ids exist only after the first save; if this one fails the pack is still opened once
+                            record.Result = Services.Idempotency.ToResult(opened.Select(x => x.Id).ToList());
+                            await db.SaveChangesAsync();
+                            await Services.Idempotency.CleanupIfDueAsync(db, record.CreatedAt);
                         }
-                    }), discordId);
-
-                    if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                    {
-                        return "Command queue is full".ToResponse(503);
                     }
+                    finally
+                    {
+                        Services.Idempotency.End(record);
+                    }
+                }), discordId);
 
+                if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
+                    return ApiResponses.QueueFull(Response);
+                handedOff = true;
+
+                try
+                {
                     if (!await exe.WaitAsync(Executable.ApiMaxWait))
                         return "Command timed out".ToResponse(504);
-
-                    if (error != null)
-                    {
-                        return error;
-                    }
-
-                    _logger?.Log($"API: opened pack {packNumber} ({cards.Count} cards) u{discordId} in {timer.ElapsedMilliseconds}ms (draw {drawMs}ms)");
-                    return cards;
                 }
+                catch (Exception)
+                {
+                    if (!committed)
+                        return "Boosterpack not opened".ToResponse(500);
+                }
+
+                if (error != null)
+                    return error;
+
+                _logger?.Log($"API: opened pack {packNumber} ({cards.Count} cards) u{discordId} key {idempotencyKey} in {timer.ElapsedMilliseconds}ms (draw {drawMs}ms)");
+                return cards;
             }
-            return "The appropriate claim was not found".ToResponse(403);
+            finally
+            {
+                if (!handedOff)
+                    Services.Idempotency.End(record);
+            }
         }
 
         /// <summary>
-        /// Aktywuje lub dezaktywuje kartę (wymagany Bearer od użytkownika)
+        /// Ustawia, czy karta jest aktywna w talii (wymagany Bearer od użytkownika)
         /// </summary>
+        /// <remarks>Powtórka z tym samym stanem niczego nie zmienia i też zwraca 200.</remarks>
         /// <param name="wid">id karty</param>
-        /// <response code="403">The appropriate claim was not found / Card is in cage / Card is on expedition</response>
+        /// <param name="active">true - aktywna, false - nieaktywna</param>
+        /// <response code="200">Card activated / Card deactivated / Card unchanged</response>
+        /// <response code="403">The appropriate claim was not found</response>
         /// <response code="404">Card not found</response>
-        /// <response code="503">Command queue is full</response>
-        [HttpPut("deck/toggle/card/{wid}"), Authorize(Policy = "Player")]
-        public async Task<IActionResult> ToggleCardStatusAsync(ulong wid)
+        /// <response code="409">Pole code: card_in_cage albo card_on_expedition</response>
+        /// <response code="503">Command queue is full, retry after the Retry-After header</response>
+        /// <response code="504">Command timed out</response>
+        [HttpPut("deck/card/{wid}"), Authorize(Policy = "Player")]
+        public async Task<IActionResult> SetCardActiveAsync(ulong wid, [FromBody] bool active)
         {
-            var currUser = ControllerContext.HttpContext.User;
-            if (currUser.HasClaim(x => x.Type == "DiscordId"))
+            if (!TryGetDiscordId(out var discordId))
+                return "The appropriate claim was not found".ToResponse(403);
+
+            IActionResult result = null;
+            var exe = new Executable($"api-deck u{discordId}", new Func<Task>(async () =>
             {
-                if (ulong.TryParse(currUser.Claims.First(x => x.Type == "DiscordId").Value, out var discordId))
+                using (var db = CreateDatabaseContext())
                 {
-                    IActionResult result = null;
-                    var exe = new Executable($"api-deck u{discordId}", new Func<Task>(async () =>
+                    var thisCard = await db.Cards.AsQueryable().FirstOrDefaultAsync(x => x.Id == wid && x.GameDeckId == discordId);
+                    if (thisCard == null)
                     {
-                        using (var db = new Database.DatabaseContext(_config))
-                        {
-                            var thisCard = await db.Cards.AsQueryable().FirstOrDefaultAsync(x => x.Id == wid && x.GameDeckId == discordId);
-                            if (thisCard == null)
-                            {
-                                result = "Card not found!".ToResponse(404);
-                                return;
-                            }
-
-                            if (thisCard.InCage)
-                            {
-                                result = "Card is in cage!".ToResponse(403);
-                                return;
-                            }
-
-                            if (thisCard.Expedition != CardExpedition.None)
-                            {
-                                result = "Card is on expedition!".ToResponse(403);
-                                return;
-                            }
-
-                            var botUser = await db.GetUserOrCreateSimpleAsync(discordId);
-                            var active = await db.Cards.AsQueryable().AsNoTracking().Where(x => x.Active && x.GameDeckId == discordId && x.Id != wid).ToListAsync();
-
-                            thisCard.Active = !thisCard.Active;
-                            if (thisCard.Active) active.Add(thisCard);
-
-                            botUser.GameDeck.DeckPower = UserExtension.CombineCardPowers(active.Select(x => x.CalculateCardPower()));
-                            botUser.GameDeck.CardsInDeck = active.Count;
-
-                            await db.SaveChangesAsync();
-
-                            QueryCache.ExpireTag(new string[] { CacheTags.User(botUser.Id) });
-                            result = "Card status toggled".ToResponse(200);
-                        }
-                    }), discordId);
-
-                    if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                    {
-                        return "Command queue is full".ToResponse(503);
+                        result = "Card not found!".ToResponse(404);
+                        return;
                     }
 
-                    if (!await exe.WaitAsync(Executable.ApiMaxWait))
-                        return "Command timed out".ToResponse(504);
-                    return result;
+                    if (thisCard.InCage)
+                    {
+                        result = ApiResponses.Conflict(CardInCageCode, "Card is in cage!");
+                        return;
+                    }
+
+                    if (thisCard.Expedition != CardExpedition.None)
+                    {
+                        result = ApiResponses.Conflict(CardOnExpeditionCode, "Card is on expedition!");
+                        return;
+                    }
+
+                    if (thisCard.Active == active)
+                    {
+                        result = "Card unchanged".ToResponse(200);
+                        return;
+                    }
+
+                    var botUser = await db.GetUserOrCreateSimpleAsync(discordId, _time);
+                    var activeCards = await db.Cards.AsQueryable().AsNoTracking().Where(x => x.Active && x.GameDeckId == discordId && x.Id != wid).ToListAsync();
+
+                    thisCard.Active = active;
+                    if (active) activeCards.Add(thisCard);
+
+                    botUser.GameDeck.DeckPower = UserExtension.CombineCardPowers(activeCards.Select(x => x.CalculateCardPower()));
+                    botUser.GameDeck.CardsInDeck = activeCards.Count;
+
+                    await db.SaveChangesAsync();
+
+                    QueryCache.ExpireTag(new string[] { CacheTags.User(botUser.Id) });
+                    result = (active ? "Card activated" : "Card deactivated").ToResponse(200);
                 }
-            }
-            return "The appropriate claim was not found".ToResponse(403);
+            }), discordId);
+
+            if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
+                return ApiResponses.QueueFull(Response);
+
+            if (!await exe.WaitAsync(Executable.ApiMaxWait))
+                return "Command timed out".ToResponse(504);
+            return result;
+        }
+
+        /// <summary>
+        /// Ustawia linię karty w pojedynkach (wymagany Bearer od użytkownika)
+        /// </summary>
+        /// <remarks>Karta z przodu jest celem dwa razy częściej i nie trafia krytycznie; przód ma najwyżej 4 karty i połowę talii. Ustawienie działa też dla kart spoza talii, po ich aktywowaniu.</remarks>
+        /// <param name="wid">id karty</param>
+        /// <param name="line">"auto" - wybiera bot, "front" - przód, "back" - tył</param>
+        /// <response code="200">Line set</response>
+        /// <response code="400">Unknown line</response>
+        /// <response code="403">The appropriate claim was not found</response>
+        /// <response code="404">Card not found</response>
+        /// <response code="503">Command queue is full, retry after the Retry-After header</response>
+        /// <response code="504">Command timed out</response>
+        [HttpPut("deck/card/{wid}/line"), Authorize(Policy = "Player")]
+        public async Task<IActionResult> SetCardLineAsync(ulong wid, [FromBody] CardLine line)
+        {
+            if (!TryGetDiscordId(out var discordId))
+                return "The appropriate claim was not found".ToResponse(403);
+
+            if (!Enum.IsDefined(line))
+                return "Unknown line".ToResponse(400);
+
+            IActionResult result = null;
+            var exe = new Executable($"api-line u{discordId}", new Func<Task>(async () =>
+            {
+                using var db = CreateDatabaseContext();
+                var thisCard = await db.Cards.AsQueryable().FirstOrDefaultAsync(x => x.Id == wid && x.GameDeckId == discordId);
+                if (thisCard == null)
+                {
+                    result = "Card not found!".ToResponse(404);
+                    return;
+                }
+
+                thisCard.Line = line;
+                await db.SaveChangesAsync();
+
+                QueryCache.ExpireTag(new string[] { CacheTags.User(discordId) });
+                result = "Line set".ToResponse(200);
+            }), discordId);
+
+            if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
+                return ApiResponses.QueueFull(Response);
+
+            if (!await exe.WaitAsync(Executable.ApiMaxWait))
+                return "Command timed out".ToResponse(504);
+            return result;
+        }
+
+        public const string CardInCageCode = "card_in_cage";
+        public const string CardOnExpeditionCode = "card_on_expedition";
+
+        private bool TryGetDiscordId(out ulong discordId)
+        {
+            discordId = 0;
+            var claim = HttpContext?.User?.Claims.FirstOrDefault(x => x.Type == "DiscordId");
+            return claim != null && ulong.TryParse(claim.Value, out discordId);
         }
 
         // one cached list serves every filter, so anonymous callers cannot fill the cache with filter variants
@@ -1522,11 +1774,10 @@ namespace Sanakan.Api.Controllers
 
         private async Task<List<CardFinalView>> ToViewWithUsernamesAsync(List<Card> cards)
         {
-            var usernames = new Dictionary<ulong, string>();
-            foreach (var shindenId in cards.Select(x => x.GameDeck.User.Shinden).Distinct())
-            {
-                usernames[shindenId] = await GetUsernameAsync(shindenId);
-            }
+            // a page can have dozens of owners, their names are looked up a few at a time instead of one by one
+            var lookups = await Services.BoundedParallel.SelectAsync(cards.Select(x => x.GameDeck.User.Shinden).Distinct(), Services.BoundedParallel.ShindenLookups,
+                async shindenId => (shindenId, Name: await GetUsernameAsync(shindenId)));
+            var usernames = lookups.ToDictionary(x => x.shindenId, x => x.Name);
             return cards.Select(x => x.ToView(usernames[x.GameDeck.User.Shinden], 0, _time)).ToList();
         }
 
@@ -1551,7 +1802,7 @@ namespace Sanakan.Api.Controllers
                 }
                 catch (Exception)
                 {
-                    _shindenFailures++;
+                    Interlocked.Increment(ref _shindenFailures);
                 }
             }
             return string.Empty;
@@ -1562,22 +1813,22 @@ namespace Sanakan.Api.Controllers
             packs = new List<BoosterPack>();
             if (boosterPacks.IsNullOrEmpty())
             {
-                return "Model is Invalid".ToResponse(500);
+                return "Model is Invalid".ToResponse(400);
             }
 
             if (boosterPacks.Count > MaxPacksPerRequest)
-                return "Model is Invalid".ToResponse(500);
+                return "Model is Invalid".ToResponse(400);
 
             foreach (var pack in boosterPacks)
             {
                 if (pack == null || pack.Count < 1 || pack.Count > MaxCardsPerRequest)
-                    return "Model is Invalid".ToResponse(500);
+                    return "Model is Invalid".ToResponse(400);
 
                 if (!Enum.IsDefined(pack.Rarity) || (pack.RarityExcluded?.Any(x => !Enum.IsDefined(x)) ?? false))
-                    return "Model is Invalid".ToResponse(500);
+                    return "Model is Invalid".ToResponse(400);
 
                 if (pack.RarityExcluded != null && Waifu.DrawableRarities.All(pack.RarityExcluded.Contains))
-                    return "Model is Invalid".ToResponse(500);
+                    return "Model is Invalid".ToResponse(400);
 
                 var rPack = pack.ToRealPack();
                 if (rPack != null) packs.Add(rPack);
@@ -1585,7 +1836,7 @@ namespace Sanakan.Api.Controllers
 
             if (packs.Count < 1)
             {
-                return "Data is Invalid".ToResponse(500);
+                return "Data is Invalid".ToResponse(400);
             }
             return null;
         }
@@ -1606,7 +1857,7 @@ namespace Sanakan.Api.Controllers
                 var current = string.IsNullOrEmpty(key);
                 var season = current ? await _shinden.GetCurrentSeasonAsync() : _shinden.GetSeason(key);
                 if (season == null || season.Characters.Count == 0)
-                    return (current ? "Can't connect to shinden!".ToResponse(503) : "Season not found!".ToResponse(404), packs);
+                    return (current ? ApiResponses.ShindenUnavailable(Response) : "Season not found!".ToResponse(404), packs);
 
                 packs[i].Season = season.Key;
             }
@@ -1629,7 +1880,8 @@ namespace Sanakan.Api.Controllers
             var t = user.GameDeck.GetTitlesWishList();
             var c = user.GameDeck.GetCardsWishList();
 
-            return Ok(await _waifu.GetCardsFromWishlistAsync(c, p, t, db, user.GameDeck.Cards));
+            var owned = t.Count > 0 ? await db.GetOwnedCharactersAsync(user.Id) : new HashSet<ulong>();
+            return Ok(await _waifu.GetCardsFromWishlistAsync(c, p, t, db, owned));
         }
 
         public static PhysicalFileResult CardImageFile(string path)

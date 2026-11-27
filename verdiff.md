@@ -1,9 +1,11 @@
-# 1.4.11.16
+# 1.5.1.3
 
-Data: 2026-11-09
+Data: 2026-11-26
 
-- Zmieniono listę pakietów i ich otwieranie na stronie, tak by pakiety o tej samej nazwie były zgrupowane razem, a numery zgadzały się z tymi na Discordzie.
+- Dodano możliwość pokazania na stronie postaci z tytułów dodanych do listy życzeń, z oznaczeniem postaci, których karty już masz; przy bardzo długiej liście tytułów brakujące postacie dochodzą przy kolejnych odświeżeniach.
+- Dodano możliwość sprawdzenia na stronie postaci z dowolnego tytułu, z oznaczeniem tych, których karty już masz.
+- Dodano sortowanie list kart według wartości rynkowej.
 
 ## Techniczne
 
-- Zmieniono zgłaszanie problemów z obrazkami kart: brak obrazka ustawionego przez gracza, który zniknął z sieci, nie jest już zgłaszany jako błąd bota.
+- Zmieniono pobieranie postaci z tytułów tak, by bardzo długie listy życzeń nie spowalniały bota innym graczom.

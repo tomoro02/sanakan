@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Discord;
 using Discord.Commands;
 using Discord.WebSocket;
+using Microsoft.EntityFrameworkCore;
 using Sanakan.Config;
 using Sanakan.Database.Models;
 using Sanakan.Extensions;
@@ -218,9 +219,15 @@ namespace Sanakan.Services.Session.Models
             bool error = false;
             bool added = false;
 
+            List<Card> offered;
+            using (var db = new Database.DatabaseContext(_config))
+            {
+                offered = await LoadOfferedCardsAsync(db, player.User.Id, wid);
+            }
+
             foreach (var id in wid)
             {
-                var card = player.Dbuser.GetCard(id);
+                var card = offered.FirstOrDefault(x => x.Id == id);
                 if (card is null)
                 {
                     error = true;
@@ -263,6 +270,10 @@ namespace Sanakan.Services.Session.Models
                 await msg.ModifyAsync(x => x.Embed = BuildEmbed());
             }
         }
+
+        // the session keeps only the offered cards, read when they are added; the exchange itself reads them again
+        public static Task<List<Card>> LoadOfferedCardsAsync(Database.DatabaseContext db, ulong userId, List<ulong> ids)
+            => db.Cards.AsQueryable().Where(x => x.GameDeckId == userId && ids.Contains(x.Id)).Include(x => x.Tags).AsNoTracking().AsSplitQuery().ToListAsync();
 
         private async Task HandleDeleteAsync(PlayerInfo player, ulong wid, IUserMessage message)
         {
@@ -425,10 +436,15 @@ namespace Sanakan.Services.Session.Models
 
         private async Task<string> FinalizeExchangeAsync(Database.DatabaseContext db)
         {
-            var user1 = await db.GetUserOrCreateAsync(P1.User.Id);
-            var user2 = await db.GetUserOrCreateAsync(P2.User.Id);
+            var user1 = await db.GetUserOrCreateWithCardsAsync(P1.User.Id, _time, P1.Cards.Select(c => c.Id).ToArray());
+            var user2 = await db.GetUserOrCreateWithCardsAsync(P2.User.Id, _time, P2.Cards.Select(c => c.Id).ToArray());
+            // both decks are recalculated from their active cards
+            await db.LoadCardsAsync(user1.GameDeck, x => x.Active);
+            await db.LoadCardsAsync(user2.GameDeck, x => x.Active);
             var cards1 = P1.Cards.Select(c => user1.GetCard(c.Id)).ToList();
             var cards2 = P2.Cards.Select(c => user2.GetCard(c.Id)).ToList();
+            await db.LoadWishesForCardsAsync(user2.GameDeck, cards1.Where(x => x != null));
+            await db.LoadWishesForCardsAsync(user1.GameDeck, cards2.Where(x => x != null));
 
             if (user1.IsBlacklisted || user2.IsBlacklisted)
                 return "Wymiana anulowana: jeden z graczy znajduje się na czarnej liście.";
@@ -436,8 +452,8 @@ namespace Sanakan.Services.Session.Models
             if (cards1.Any(c => !CanTransfer(c, user2)) || cards2.Any(c => !CanTransfer(c, user1)))
                 return "Wymiana anulowana: co najmniej jedna z oferowanych kart nie może już zostać wymieniona.";
 
-            if ((long)user1.GameDeck.Cards.Count - cards1.Count + cards2.Count > user1.GameDeck.MaxNumberOfCards
-                || (long)user2.GameDeck.Cards.Count - cards2.Count + cards1.Count > user2.GameDeck.MaxNumberOfCards)
+            if ((long)await db.CountCardsAsync(user1.Id) - cards1.Count + cards2.Count > user1.GameDeck.MaxNumberOfCards
+                || (long)await db.CountCardsAsync(user2.Id) - cards2.Count + cards1.Count > user2.GameDeck.MaxNumberOfCards)
                 return "Wymiana anulowana: jeden z graczy nie ma wystarczająco miejsca na otrzymywane karty.";
 
             var u1Data = (user1, Math.Max(cards1.Count, 1), await db.GetTagAsync(_tags, P1.Tag, P1.User.Id), P1.User.GetUserNickInGuild());
@@ -448,6 +464,22 @@ namespace Sanakan.Services.Session.Models
 
             foreach (var card in cards2)
                 await card.ExchangeWithAsync(u2Data, u1Data, db, _time);
+
+            var record = new Database.Models.Analytics.CardExchange
+            {
+                Date = _time.Now(),
+                User1Id = user1.Id,
+                User2Id = user2.Id,
+                User1Gave = cards1.Count,
+                User2Gave = cards2.Count,
+                MessageId = Message?.Id,
+            };
+            foreach (var card in cards1)
+                record.Cards.Add(new Database.Models.Analytics.CardExchangeCard { CardId = card.Id, FromUserId = user1.Id, ToUserId = user2.Id });
+            foreach (var card in cards2)
+                record.Cards.Add(new Database.Models.Analytics.CardExchangeCard { CardId = card.Id, FromUserId = user2.Id, ToUserId = user1.Id });
+            db.CardExchanges.Add(record);
+            await ExchangeImport.RememberNamesAsync(db, new[] { (user1.Id, P1.User.GetUserNickInGuild(), _time.Now()), (user2.Id, P2.User.GetUserNickInGuild(), _time.Now()) });
 
             await db.SaveChangesAsync();
             QueryCache.ExpireTag(new string[] { CacheTags.User(P1.User.Id), CacheTags.User(P2.User.Id) });
@@ -465,7 +497,9 @@ namespace Sanakan.Services.Session.Models
                         if (Outcome == ExchangeOutcome.None && P1 != null && P2 != null)
                         {
                             Outcome = ExchangeOutcome.Expired;
-                            OutcomeText = "Przez 2 minuty nikt nic nie zrobił. Karty zostały u właścicieli.";
+                            OutcomeText = ShutdownCleanup.IsStopping
+                                ? "Wymiana przerwana: bot się restartuje. Karty zostały u właścicieli."
+                                : "Przez 2 minuty nikt nic nie zrobił. Karty zostały u właścicieli.";
                             await msg.ModifyAsync(x => x.Embed = BuildEmbed());
                         }
 

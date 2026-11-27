@@ -49,16 +49,34 @@ namespace Sanakan.Extensions
         {
             return (await context.Users.AsQueryable().Where(x => x.Id == userId).Include(x => x.Stats).Include(x => x.SMConfig).Include(x => x.TimeStatuses).Include(x => x.GameDeck).ThenInclude(x => x.PvPStats)
                 .Include(x => x.GameDeck).ThenInclude(x => x.Items).Include(x => x.GameDeck).ThenInclude(x => x.Cards).ThenInclude(x => x.Tags).Include(x => x.GameDeck)
-                .ThenInclude(x => x.BoosterPacks).ThenInclude(x => x.Characters).Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks).ThenInclude(x => x.RarityExcludedFromPack)
+                .ThenInclude(x => x.BoosterPacks)
                 .Include(x => x.GameDeck).ThenInclude(x => x.ExpContainer).Include(x => x.GameDeck).ThenInclude(x => x.Wishes)
                 .Include(x => x.GameDeck).ThenInclude(x => x.Figures).Include(x => x.GameDeck).ThenInclude(x => x.Tags).AsNoTracking().AsSplitQuery().FromCacheAsync(context, $"user-full-{userId}", CacheTags.User(userId))).FirstOrDefault();
         }
+
+        // the user with the deck row and no deck collection, read only
+        public static Task<User> GetUserWithDeckAsync(this Database.DatabaseContext context, ulong userId)
+            => context.Users.AsQueryable().Include(x => x.GameDeck).AsNoTracking().FirstOrDefaultAsync(x => x.Id == userId);
+
+        // the wishlist views need the deck's wishes, not its collection
+        public static Task<User> GetWishlistOwnerAsync(this Database.DatabaseContext context, ulong userId)
+            => context.Users.AsQueryable().Include(x => x.GameDeck).ThenInclude(x => x.Wishes).AsNoTracking().FirstOrDefaultAsync(x => x.Id == userId);
+
+        public static Task<User> GetWishlistOwnerByShindenIdAsync(this Database.DatabaseContext context, ulong shindenId)
+            => context.Users.AsQueryable().Include(x => x.GameDeck).ThenInclude(x => x.Wishes).AsNoTracking().FirstOrDefaultAsync(x => shindenId != 0 && x.Shinden == shindenId);
+
+        public static async Task<HashSet<ulong>> GetOwnedCharactersAsync(this Database.DatabaseContext context, ulong userId)
+            => (await context.Cards.AsQueryable().Where(x => x.GameDeckId == userId).Select(x => x.Character).Distinct().ToListAsync()).ToHashSet();
 
         public static async Task<User> GetCachedNoGameDeckUserAsync(this Database.DatabaseContext context, ulong userId)
         {
             return (await context.Users.AsQueryable().Where(x => x.Id == userId).Include(x => x.Stats).Include(x => x.SMConfig).Include(x => x.TimeStatuses)
                 .AsNoTracking().AsSplitQuery().FromCacheAsync(context, $"user-nodeck-{userId}", CacheTags.User(userId))).FirstOrDefault();
         }
+
+        // the user with the deck row and no deck collection, read only
+        public static Task<User> GetUserWithDeckByShindenIdAsync(this Database.DatabaseContext context, ulong shindenId)
+            => context.Users.AsQueryable().Include(x => x.GameDeck).AsNoTracking().FirstOrDefaultAsync(x => shindenId != 0 && x.Shinden == shindenId);
 
         public static async Task<User> GetCachedFullUserByShindenIdAsync(this Database.DatabaseContext context, ulong shindenId)
         {
@@ -82,7 +100,7 @@ namespace Sanakan.Extensions
         {
             return (await context.Users.AsQueryable().Include(x => x.Stats).Include(x => x.SMConfig).Include(x => x.TimeStatuses).Include(x => x.GameDeck).ThenInclude(x => x.PvPStats).Include(x => x.GameDeck).ThenInclude(x => x.Wishes)
                 .Include(x => x.GameDeck).ThenInclude(x => x.Items).Include(x => x.GameDeck).ThenInclude(x => x.ExpContainer).Include(x => x.GameDeck).ThenInclude(x => x.Cards).ThenInclude(x => x.Tags)
-                .Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks).ThenInclude(x => x.Characters).Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks).ThenInclude(x => x.RarityExcludedFromPack)
+                .Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks)
                 .Include(x => x.GameDeck).ThenInclude(x => x.Figures).AsNoTracking().AsSplitQuery()
                 .FromCacheAsync(context, "users-all-full", new MemoryCacheEntryOptions{ AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(6) })).ToList();
         }
@@ -96,14 +114,14 @@ namespace Sanakan.Extensions
             return all.Where(x => x.UserId != ignore).ToList();
         }
 
-        public static async Task<User> GetUserOrCreateSimpleAsync(this Database.DatabaseContext context, ulong userId)
+        public static async Task<User> GetUserOrCreateSimpleAsync(this Database.DatabaseContext context, ulong userId, Services.Time.ISystemTime time)
         {
             var user = await context.Users.AsQueryable().Where(x => x.Id == userId).Include(x => x.Stats).Include(x => x.SMConfig).Include(x => x.TimeStatuses).Include(x => x.GameDeck).ThenInclude(x => x.Wishes)
                 .Include(x => x.GameDeck).ThenInclude(x => x.ExpContainer).Include(x => x.GameDeck).ThenInclude(x => x.Tags).Include(x => x.GameDeck).ThenInclude(x => x.Items).AsSplitQuery().FirstOrDefaultAsync();
 
             if (user == null)
             {
-                user = user.Default(userId, DateTime.Now);
+                user = user.Default(userId, time.Now());
                 await context.Users.AddAsync(user);
             }
 
@@ -127,28 +145,27 @@ namespace Sanakan.Extensions
                 .ToDictionaryAsync(x => x.Key, x => x.Count);
         }
 
-        public static async Task<User> GetUserOrCreateAsync(this Database.DatabaseContext context, ulong userId)
+        public static async Task<User> GetUserOrCreateAsync(this Database.DatabaseContext context, ulong userId, Services.Time.ISystemTime time)
         {
             var user = await context.Users.AsQueryable().Where(x => x.Id == userId).Include(x => x.Stats).Include(x => x.SMConfig).Include(x => x.TimeStatuses).Include(x => x.GameDeck).ThenInclude(x => x.PvPStats).Include(x => x.GameDeck).ThenInclude(x => x.Wishes)
                 .Include(x => x.GameDeck).ThenInclude(x => x.Items).Include(x => x.GameDeck).ThenInclude(x => x.Cards).ThenInclude(x => x.Tags).Include(x => x.GameDeck)
-                .ThenInclude(x => x.ExpContainer).Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks).ThenInclude(x => x.Characters).Include(x => x.GameDeck)
-                .ThenInclude(x => x.BoosterPacks).ThenInclude(x => x.RarityExcludedFromPack).Include(x => x.GameDeck).ThenInclude(x => x.Tags)
+                .ThenInclude(x => x.ExpContainer).Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks).Include(x => x.GameDeck).ThenInclude(x => x.Tags)
                 .Include(x => x.GameDeck).ThenInclude(x => x.Figures).AsSplitQuery().FirstOrDefaultAsync();
 
             if (user == null)
             {
-                user = user.Default(userId, DateTime.Now);
+                user = user.Default(userId, time.Now());
                 await context.Users.AddAsync(user);
             }
 
             return user;
         }
 
-        public static async Task RemoveUserAsync(this Database.DatabaseContext context, ulong userId, bool removeCards = false)
+        public static async Task RemoveUserAsync(this Database.DatabaseContext context, ulong userId, Services.Time.ISystemTime time, bool removeCards = false)
         {
             // cards of removed users go to this account; its own cards are not needed here
-            var fakeu = await context.GetUserOrCreateSimpleAsync(1);
-            var user = await context.GetUserOrCreateAsync(userId);
+            var fakeu = await context.GetUserOrCreateSimpleAsync(1, time);
+            var user = await context.GetUserOrCreateAsync(userId, time);
 
             if (!removeCards)
             {
@@ -195,12 +212,12 @@ namespace Sanakan.Extensions
         }
 
         // checked again right before removal, the user could have come back since the scan
-        public static async Task<bool> RemoveUserLeftBeforeAsync(this Database.DatabaseContext context, ulong userId, DateTime cutoff)
+        public static async Task<bool> RemoveUserLeftBeforeAsync(this Database.DatabaseContext context, ulong userId, DateTime cutoff, Services.Time.ISystemTime time)
         {
             if (!await context.Users.AsQueryable().AnyAsync(x => x.Id == userId && x.LeftAt != null && x.LeftAt <= cutoff))
                 return false;
 
-            await context.RemoveUserAsync(userId);
+            await context.RemoveUserAsync(userId, time);
             return true;
         }
 
@@ -227,12 +244,12 @@ namespace Sanakan.Extensions
         }
 
         // checked again right before removal, the user could have come back or got a leave date since the scan
-        public static async Task<bool> RemoveUserWithoutLeaveDateAsync(this Database.DatabaseContext context, ulong userId)
+        public static async Task<bool> RemoveUserWithoutLeaveDateAsync(this Database.DatabaseContext context, ulong userId, Services.Time.ISystemTime time)
         {
             if (userId == 1 || !await context.Users.AsQueryable().AnyAsync(x => x.Id == userId && x.LeftAt == null))
                 return false;
 
-            await context.RemoveUserAsync(userId);
+            await context.RemoveUserAsync(userId, time);
             return true;
         }
 
@@ -251,10 +268,170 @@ namespace Sanakan.Extensions
         {
             return await context.Users.AsQueryable().Include(x => x.Stats).Include(x => x.SMConfig).Include(x => x.TimeStatuses).Include(x => x.GameDeck).ThenInclude(x => x.PvPStats).Include(x => x.GameDeck).ThenInclude(x => x.Wishes)
                 .Include(x => x.GameDeck).ThenInclude(x => x.Items).Include(x => x.GameDeck).ThenInclude(x => x.Cards).ThenInclude(x => x.Tags).Include(x => x.GameDeck)
-                .ThenInclude(x => x.ExpContainer).Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks).ThenInclude(x => x.Characters).Include(x => x.GameDeck)
-                .ThenInclude(x => x.BoosterPacks).ThenInclude(x => x.RarityExcludedFromPack)
+                .ThenInclude(x => x.ExpContainer).Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks)
                 .Include(x => x.GameDeck).ThenInclude(x => x.Figures).AsNoTracking().AsSplitQuery().FirstOrDefaultAsync(x => x.Id == userId);
         }
+
+        // the user row with its stats, slot machine settings, time statuses and the deck row, without any deck collection
+        public static async Task<User> GetUserOrCreateLightAsync(this Database.DatabaseContext context, ulong userId, Services.Time.ISystemTime time)
+        {
+            var user = await context.Users.AsQueryable().Where(x => x.Id == userId).Include(x => x.Stats).Include(x => x.SMConfig)
+                .Include(x => x.TimeStatuses).Include(x => x.GameDeck).FirstOrDefaultAsync();
+
+            if (user == null)
+            {
+                user = user.Default(userId, time.Now());
+                await context.Users.AddAsync(user);
+            }
+
+            return user;
+        }
+
+        // For commands working on a few cards: items, figures, the experience container and the packs (without their
+        // characters) are loaded, of the cards only the given ones. Collections left out stay null, so code that
+        // reaches for them fails loudly instead of acting on missing data.
+        public static async Task<User> GetUserOrCreateWithCardsAsync(this Database.DatabaseContext context, ulong userId, Services.Time.ISystemTime time, params ulong[] cardIds)
+        {
+            var user = await context.Users.AsQueryable().Where(x => x.Id == userId).Include(x => x.Stats).Include(x => x.SMConfig).Include(x => x.TimeStatuses)
+                .Include(x => x.GameDeck).ThenInclude(x => x.Items).Include(x => x.GameDeck).ThenInclude(x => x.Figures)
+                .Include(x => x.GameDeck).ThenInclude(x => x.ExpContainer).Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks)
+                .Include(x => x.GameDeck).ThenInclude(x => x.Cards.Where(c => cardIds.Contains(c.Id))).ThenInclude(x => x.Tags)
+                .AsSplitQuery().FirstOrDefaultAsync();
+
+            if (user == null)
+            {
+                user = user.Default(userId, time.Now());
+                await context.Users.AddAsync(user);
+            }
+
+            return user;
+        }
+
+        // a duel needs the deck row and its active cards, not the whole collection nor the fight history
+        public static async Task<User> GetUserOrCreateWithActiveCardsAsync(this Database.DatabaseContext context, ulong userId, Services.Time.ISystemTime time)
+        {
+            var user = await context.Users.AsQueryable().Where(x => x.Id == userId).Include(x => x.Stats).Include(x => x.SMConfig).Include(x => x.TimeStatuses)
+                .Include(x => x.GameDeck).ThenInclude(x => x.ExpContainer)
+                .Include(x => x.GameDeck).ThenInclude(x => x.Cards.Where(c => c.Active)).ThenInclude(x => x.Tags)
+                .AsSplitQuery().FirstOrDefaultAsync();
+
+            if (user == null)
+            {
+                user = user.Default(userId, time.Now());
+                await context.Users.AddAsync(user);
+            }
+
+            return user;
+        }
+
+        // the free card needs only the ultimate cards (cooldown reduction); the card limit is checked with CountCardsAsync
+        public static async Task<User> GetUserOrCreateWithUltimateCardsAsync(this Database.DatabaseContext context, ulong userId, Services.Time.ISystemTime time)
+        {
+            var user = await context.Users.AsQueryable().Where(x => x.Id == userId).Include(x => x.Stats).Include(x => x.SMConfig).Include(x => x.TimeStatuses)
+                .Include(x => x.GameDeck).ThenInclude(x => x.ExpContainer)
+                .Include(x => x.GameDeck).ThenInclude(x => x.Cards.Where(c => c.FromFigure))
+                .AsSplitQuery().FirstOrDefaultAsync();
+
+            if (user == null)
+            {
+                user = user.Default(userId, time.Now());
+                await context.Users.AddAsync(user);
+            }
+
+            return user;
+        }
+
+        // the whole collection with tags and nothing else, read only, in id order like the deck include returned it
+        public static async Task<List<Card>> GetAllCardsAsync(this Database.DatabaseContext context, ulong userId)
+            => (await context.Cards.AsQueryable().Where(x => x.GameDeckId == userId).Include(x => x.Tags).AsNoTracking().AsSplitQuery().ToListAsync())
+                .OrderBy(x => x.Id).ToList();
+
+        // the deck row, the statistics and of the cards only those GetWaifuCard picks from, read only
+        public static async Task<User> GetUserWithWaifuCardsAsync(this Database.DatabaseContext context, ulong userId)
+        {
+            var user = await context.Users.AsQueryable().Where(x => x.Id == userId).Include(x => x.Stats)
+                .Include(x => x.GameDeck).ThenInclude(x => x.ExpContainer).AsNoTracking().FirstOrDefaultAsync();
+            if (user?.GameDeck == null) return user;
+
+            var deck = user.GameDeck;
+            var premium = deck.PremiumWaifu;
+            var waifu = deck.Waifu;
+            deck.Cards = premium == 0 && waifu == 0 ? new List<Card>() : await context.Cards.AsQueryable()
+                .Where(x => x.GameDeckId == userId && (x.Id == premium || (waifu != 0 && x.Character == waifu)))
+                .Include(x => x.Tags).AsNoTracking().AsSplitQuery().ToListAsync();
+            return user;
+        }
+
+        public static Task<int> CountCardsAsync(this Database.DatabaseContext context, ulong userId)
+            => context.Cards.AsQueryable().CountAsync(x => x.GameDeckId == userId);
+
+        public static Task<int> CountCardsOnExpeditionAsync(this Database.DatabaseContext context, ulong userId)
+            => context.Cards.AsQueryable().CountAsync(x => x.GameDeckId == userId && x.Expedition != CardExpedition.None);
+
+        // the karma reversal reward flips the yami and raito cards, no other reward touches the collection
+        public static async Task<User> GetUserOrCreateForLotteryAsync(this Database.DatabaseContext context, ulong userId, Services.Time.ISystemTime time)
+        {
+            var user = await context.GetUserOrCreateWithCardsAsync(userId, time);
+            await context.LoadCardsAsync(user.GameDeck, x => x.Dere == Dere.Yami || x.Dere == Dere.Raito);
+            return user;
+        }
+
+        // adds the player's matching cards to the already loaded part of the collection
+        public static async Task LoadCardsAsync(this Database.DatabaseContext context, GameDeck deck, System.Linq.Expressions.Expression<Func<Card, bool>> filter)
+        {
+            if (context.Entry(deck).State == EntityState.Added) return;
+
+            var deckId = deck.Id;
+            await context.Cards.AsQueryable().Where(x => x.GameDeckId == deckId).Where(filter).Include(x => x.Tags).LoadAsync();
+        }
+
+        // fills the deck's wishlist with only the entry for this character
+        public static Task LoadCharacterWishAsync(this Database.DatabaseContext context, GameDeck deck, ulong characterId)
+            => context.LoadCharacterWishesAsync(deck, new[] { characterId });
+
+        public static async Task LoadCharacterWishesAsync(this Database.DatabaseContext context, GameDeck deck, IEnumerable<ulong> characterIds)
+        {
+            deck.Wishes ??= new List<WishlistObject>();
+            if (context.Entry(deck).State == EntityState.Added) return;
+
+            var ids = characterIds.Distinct().ToList();
+            var deckId = deck.Id;
+            await context.Wishes.AsQueryable().Where(x => x.GameDeckId == deckId && x.Type == WishlistObjectType.Character && ids.Contains(x.ObjectId)).LoadAsync();
+        }
+
+        // the receiving player's wishes that these cards fulfil: the card itself or its character
+        public static async Task LoadWishesForCardsAsync(this Database.DatabaseContext context, GameDeck deck, IEnumerable<Card> cards)
+        {
+            deck.Wishes ??= new List<WishlistObject>();
+            if (context.Entry(deck).State == EntityState.Added) return;
+
+            var cardIds = cards.Select(x => x.Id).Distinct().ToList();
+            var characterIds = cards.Select(x => x.Character).Distinct().ToList();
+            var deckId = deck.Id;
+            await context.Wishes.AsQueryable().Where(x => x.GameDeckId == deckId && ((x.Type == WishlistObjectType.Card && cardIds.Contains(x.ObjectId))
+                || (x.Type == WishlistObjectType.Character && characterIds.Contains(x.ObjectId)))).LoadAsync();
+        }
+
+        // opening packs needs the packs with their contents; the new cards are only added, the collection is counted with CountCardsAsync
+        public static async Task<User> GetUserOrCreateWithBoosterPacksAsync(this Database.DatabaseContext context, ulong userId, Services.Time.ISystemTime time)
+        {
+            var user = await context.Users.AsQueryable().Where(x => x.Id == userId).Include(x => x.Stats).Include(x => x.SMConfig).Include(x => x.TimeStatuses)
+                .Include(x => x.GameDeck).ThenInclude(x => x.ExpContainer)
+                .Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks)
+                .AsSplitQuery().FirstOrDefaultAsync();
+
+            if (user == null)
+            {
+                user = user.Default(userId, time.Now());
+                await context.Users.AddAsync(user);
+            }
+
+            user.GameDeck.Cards ??= new List<Card>();
+            return user;
+        }
+
+        public static Task<User> GetUserWithItemsAsync(this Database.DatabaseContext context, ulong userId)
+            => context.Users.AsQueryable().Include(x => x.GameDeck).ThenInclude(x => x.Items).AsNoTracking().FirstOrDefaultAsync(x => x.Id == userId);
 
         public static async Task<int> RecalculateWishlistCountsAsync(this Database.DatabaseContext context, DateTime now)
         {

@@ -30,7 +30,7 @@ namespace Sanakan.Api.Controllers
     [Route("api/[controller]")]
     public class UserController : ControllerBase
     {
-        private const ulong MainGuildId = 245931283031523330;
+        internal const ulong MainGuildId = 245931283031523330;
         private static readonly SemaphoreSlim AccountLinkLock = new SemaphoreSlim(1, 1);
 
         private readonly IConfig _config;
@@ -39,15 +39,11 @@ namespace Sanakan.Api.Controllers
         private readonly IExecutor _executor;
         private readonly ShindenClient _shClient;
         private readonly Services.Shinden _shinden;
-        private readonly TagHelper _tags;
-        private readonly Services.Profile _profile;
         private readonly DiscordSocketClient _client;
 
         public UserController(DiscordSocketClient client, ShindenClient shClient, ILogger logger,
-            IExecutor executor, IConfig config, ISystemTime time, Services.Shinden shinden, TagHelper tags, Services.Profile profile)
+            IExecutor executor, IConfig config, ISystemTime time, Services.Shinden shinden)
         {
-            _tags = tags;
-            _profile = profile;
             _time = time;
             _config = config;
             _client = client;
@@ -72,6 +68,28 @@ namespace Sanakan.Api.Controllers
         }
 
         /// <summary>
+        /// Przekierowuje do aktualnego awatara użytkownika discorda (używane w embedach bota)
+        /// </summary>
+        /// <param name="id">id użytkownika discorda</param>
+        /// <param name="guild">id serwera, z którego brać awatar serwerowy</param>
+        /// <response code="302">Adres awatara na CDN Discorda; domyślny awatar, gdy bot nie widzi użytkownika</response>
+        [HttpGet("discord/{id}/avatar"), AllowAnonymous]
+        public IActionResult GetDiscordAvatar(ulong id, [FromQuery] ulong? guild)
+        {
+            var user = FindCachedDiscordUser(id, guild);
+            Response.Headers.CacheControl = "public, max-age=3600";
+            return Redirect(user?.GetUserOrDefaultAvatarUrl(guild != null) ?? Discord.CDN.GetDefaultUserAvatarUrl(id));
+        }
+
+        // Only the gateway cache: a REST lookup per anonymous call could use up the bot's Discord rate limit.
+        protected virtual Discord.IUser FindCachedDiscordUser(ulong id, ulong? guild)
+        {
+            if (_client == null) return null;
+            var member = guild == null ? null : _client.GetGuild(guild.Value)?.GetUser(id);
+            return (Discord.IUser)member ?? _client.GetUser(id);
+        }
+
+        /// <summary>
         /// Wyszukuje id użytkownika na shinden
         /// </summary>
         /// <param name="name">nazwa użytkownika</param>
@@ -89,7 +107,7 @@ namespace Sanakan.Api.Controllers
             }
             catch (Exception)
             {
-                return "Can't connect to shinden!".ToResponse(503);
+                return ApiResponses.ShindenUnavailable(Response);
             }
 
             if (!res.IsSuccessStatusCode())
@@ -114,7 +132,7 @@ namespace Sanakan.Api.Controllers
             }
             catch (Exception)
             {
-                return "Can't connect to shinden!".ToResponse(503);
+                return ApiResponses.ShindenUnavailable(Response);
             }
 
             if (username == null)
@@ -190,24 +208,33 @@ namespace Sanakan.Api.Controllers
         }
 
         /// <summary>
-        /// Pobiera uprawnienia użytkownika na serwerze: dev, tester, admin, moderator itp. (token strony lub nagłówek x-app-key z uprawnieniem Info)
+        /// Pobiera uprawnienia użytkownika na serwerze: dev, tester, admin, moderator itp. (token strony lub nagłówek x-app-key z uprawnieniem Sansite)
         /// </summary>
         /// <param name="id">id użytkownika discorda</param>
         /// <param name="guildId">id serwera, domyślnie główny serwer</param>
         /// <response code="404">Guild not found</response>
-        [HttpGet("discord/{id}/permissions"), Authorize(Policy = "Info")]
+        [HttpGet("discord/{id}/permissions"), Authorize(Policy = "Sansite")]
         public async Task<ActionResult<UserPermissions>> GetUserPermissionsByDiscordIdAsync(ulong id, [FromQuery] ulong? guildId)
         {
             return await GetUserPermissionsAsync(id, guildId ?? MainGuildId);
         }
 
         /// <summary>
-        /// Pobiera uprawnienia użytkownika na serwerze: dev, tester, admin, moderator itp. (token strony lub nagłówek x-app-key z uprawnieniem Info)
+        /// Pobiera id kont z listy Dev w configu bota, pomijanych w statystykach gry (token strony lub nagłówek x-app-key z uprawnieniem Site)
+        /// </summary>
+        [HttpGet("excluded-from-stats"), Authorize(Policy = "Site")]
+        public ActionResult<List<string>> GetUsersExcludedFromStats()
+        {
+            return (_config.Get().Dev ?? new List<ulong>()).Select(x => x.ToString()).ToList();
+        }
+
+        /// <summary>
+        /// Pobiera uprawnienia użytkownika na serwerze: dev, tester, admin, moderator itp. (token strony lub nagłówek x-app-key z uprawnieniem Sansite)
         /// </summary>
         /// <param name="id">id użytkownika shindena</param>
         /// <param name="guildId">id serwera, domyślnie główny serwer</param>
         /// <response code="404">User or guild not found</response>
-        [HttpGet("shinden/{id}/permissions"), Authorize(Policy = "Info")]
+        [HttpGet("shinden/{id}/permissions"), Authorize(Policy = "Sansite")]
         public async Task<ActionResult<UserPermissions>> GetUserPermissionsByShindenIdAsync(ulong id, [FromQuery] ulong? guildId)
         {
             using (var db = new Database.DatabaseContext(_config))
@@ -220,114 +247,6 @@ namespace Sanakan.Api.Controllers
 
                 return await GetUserPermissionsAsync(discordId.Value, guildId ?? MainGuildId);
             }
-        }
-
-        /// <summary>
-        /// Pobiera dane do podglądu profilu w Profilatorze: kod wyglądu z obrazkami (wysłanymi na kanał śmieci głównego serwera), liczby, karty i statystyki z Shindena (nagłówek x-app-key z uprawnieniem Info)
-        /// </summary>
-        /// <param name="id">id użytkownika discorda</param>
-        /// <response code="404">User not found</response>
-        [HttpGet("discord/{id}/profile"), Authorize(Policy = "Info")]
-        public async Task<ActionResult<ProfilePreview>> GetProfilePreviewAsync(ulong id)
-        {
-            using (var db = new Database.DatabaseContext(_config))
-            {
-                var user = await db.GetCachedFullUserAsync(id);
-                if (user == null)
-                {
-                    return "User not found!".ToResponse(404);
-                }
-
-                var ranking = await db.GetCachedAllUsersLiteAsync(1);
-                var top = ranking.OrderByDescending(x => x.ExpCnt).Select(x => x.Id).ToList().IndexOf(id) + 1;
-
-                // as the profile is drawn: the colour of the highest role, grey without one
-                var member = _client.GetGuild(MainGuildId)?.GetUser(id);
-                var account = (Discord.IUser)member ?? _client.GetUser(id);
-                var color = member?.Roles.OrderByDescending(x => x.Position).FirstOrDefault()?.Color ?? Discord.Color.Default;
-                if (color == Discord.Color.Default)
-                    color = Discord.Color.DarkerGrey;
-
-                // the code with the account's own pictures, sent to the trash channel of the main server
-                var gConfig = await db.GetCachedGuildFullConfigAsync(MainGuildId);
-                var trash = _client.GetGuild(MainGuildId)?.GetTextChannel(gConfig?.WaifuConfig?.TrashCommandsChannel ?? 0);
-                var code = trash == null ? ProfileCode.FromUser(user) : await _profile.GetProfileCodeWithImagesAsync(user, trash, true);
-
-                var shinden = await GetShindenUserAsync(user.Shinden);
-                var stats = shinden?.ListStats;
-                var cards = user.GameDeck.Cards;
-                var waifu = user.GameDeck.Waifu != 0 ? user.GameDeck.GetWaifuCard() : null;
-
-                return new ProfilePreview
-                {
-                    Code = code.Encode(),
-                    Nick = account?.GetUserNickInGuild() ?? "",
-                    Avatar = account?.GetUserOrDefaultAvatarUrl(true) ?? "",
-                    Color = "#" + color.RawValue.ToString("x6"),
-                    Rank = shinden?.Rank ?? "",
-                    Level = user.Level,
-                    Exp = user.ExpCnt,
-                    Top = top,
-                    Messages = user.MessagesCnt,
-                    Sc = user.ScCnt,
-                    Tc = user.TcCnt,
-                    Ac = user.AcCnt,
-                    Ct = user.GameDeck.CTCnt,
-                    Pc = user.GameDeck.PVPCoins,
-                    Cards = cards.Count,
-                    Limit = user.GameDeck.MaxNumberOfCards,
-                    Karma = user.GameDeck.Karma,
-                    Rarities = cards.Where(x => !x.FromFigure).GroupBy(x => x.Rarity).ToDictionary(x => x.Key.ToString(), x => x.Count()),
-                    Scalpels = cards.Count(x => !string.IsNullOrEmpty(x.CustomImage)),
-                    Scissors = cards.Count(x => !string.IsNullOrEmpty(x.CustomBorder)),
-                    Ultimates = cards.Count(x => x.FromFigure),
-                    Waifu = waifu == null ? null : CardFinalView.GetCardProfileInShindenUrl(waifu),
-                    Gallery = user.GetProfileGalleryCards(_tags.GetTag(TagType.Gallery).Id, 12).Select(CardFinalView.GetCardProfileInShindenUrl).ToList(),
-                    Anime = ToListStats(stats?.AnimeStatus, stats?.AnimeMeanScore, stats?.EpisodesCount, stats?.AnimeTime),
-                    Manga = ToListStats(stats?.MangaStatus, stats?.MangaMeanScore, stats?.ChaptersCount, stats?.MangaTime),
-                };
-            }
-        }
-
-        private async Task<IUserInfo> GetShindenUserAsync(ulong shindenId)
-        {
-            if (shindenId == 0)
-                return null;
-
-            try
-            {
-                var res = await _shClient.User.GetAsync(shindenId);
-                return res.IsSuccessStatusCode() ? res.Body : null;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError($"API: profile preview: shinden user {shindenId}: {ex.Message}");
-                return null;
-            }
-        }
-
-        private static ProfileListStats ToListStats(ISeriesStatus status, IMeanScore score, ulong? count, IDedicatedTime time)
-        {
-            if (status == null)
-                return null;
-
-            return new ProfileListStats
-            {
-                InProgress = status.InProgress ?? 0,
-                Completed = status.Completed ?? 0,
-                Skipped = status.Skipped ?? 0,
-                OnHold = status.OnHold ?? 0,
-                Dropped = status.Dropped ?? 0,
-                InPlan = status.InPlan ?? 0,
-                Total = status.Total ?? 0,
-                Rating = score?.Rating ?? 0,
-                Count = count ?? 0,
-                Years = time?.Years ?? 0,
-                Months = time?.Months ?? 0,
-                Days = time?.Days ?? 0,
-                Hours = time?.Hours ?? 0,
-                Minutes = time?.Minutes ?? 0,
-            };
         }
 
         private async Task<ActionResult<UserPermissions>> GetUserPermissionsAsync(ulong userId, ulong guildId)
@@ -384,7 +303,7 @@ namespace Sanakan.Api.Controllers
         /// Lista accounts zawiera discordUserId, shindenUserId, username, nickname i avatarUrl dla istniejących powiązań.
         /// Identyfikatory są tekstem; przy niedostępnym koncie Discord nazwy i awatar mają wartość null.
         /// </response>
-        /// <response code="503">Kolejka poleceń jest pełna.</response>
+        /// <response code="503">Kolejka poleceń jest pełna, ponów po czasie z nagłówka Retry-After.</response>
         /// <response code="504">Przekroczono 30 sekund oczekiwania; zadanie może nadal się wykonać.</response>
         [HttpPut("register"), Authorize(Policy = "Site")]
         public async Task<IActionResult> RegisterUserAsync([FromBody, Required]UserRegistration id)
@@ -435,7 +354,7 @@ namespace Sanakan.Api.Controllers
                         return;
                     }
 
-                    botUser = await db.GetUserOrCreateSimpleAsync(id.DiscordUserId);
+                    botUser = await db.GetUserOrCreateSimpleAsync(id.DiscordUserId, _time);
                     botUser.Shinden = id.ShindenUserId;
                     await db.SaveChangesAsync();
                     QueryCache.ExpireTag(new string[] { CacheTags.User(id.DiscordUserId), CacheTags.UserProfile(id.ShindenUserId) });
@@ -448,7 +367,7 @@ namespace Sanakan.Api.Controllers
             }), id.DiscordUserId, Priority.High);
 
             if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                return "Command queue is full".ToResponse(503);
+                return ApiResponses.QueueFull(Response);
 
             if (!await exe.WaitAsync(Executable.ApiMaxWait))
                 return "Command timed out".ToResponse(504);
@@ -465,7 +384,7 @@ namespace Sanakan.Api.Controllers
         /// <response code="400">Identyfikator Discord lub Shinden ma wartość zero.</response>
         /// <response code="404">Nie znaleziono gracza w bazie.</response>
         /// <response code="409">Kod account_link_mismatch: konto Discord jest teraz połączone z innym Shindenem. Lista accounts zawiera aktualne powiązanie; nie usunięto go.</response>
-        /// <response code="503">Kolejka poleceń jest pełna.</response>
+        /// <response code="503">Kolejka poleceń jest pełna, ponów po czasie z nagłówka Retry-After.</response>
         /// <response code="504">Przekroczono 30 sekund oczekiwania; zadanie może nadal się wykonać.</response>
         [HttpDelete("discord/{discordUserId}/shinden/{shindenUserId}"), Authorize(Policy = "Site")]
         public async Task<IActionResult> DisconnectUserAsync(ulong discordUserId, ulong shindenUserId)
@@ -509,7 +428,7 @@ namespace Sanakan.Api.Controllers
             }), discordUserId, Priority.High);
 
             if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                return "Command queue is full".ToResponse(503);
+                return ApiResponses.QueueFull(Response);
 
             if (!await exe.WaitAsync(Executable.ApiMaxWait))
                 return "Command timed out".ToResponse(504);
@@ -566,145 +485,54 @@ namespace Sanakan.Api.Controllers
         /// Zmiana ilości punktów TC użytkownika
         /// </summary>
         /// <remarks>
-        /// Z nagłówkiem Idempotency-Key odpowiedź przychodzi po zapisie TC; powtórka tej samej operacji w ciągu 48 h
-        /// nie zmienia salda ponownie i zwraca Idempotent-Replayed: true. Bez nagłówka każde żądanie dodaje TC jak wcześniej.
-        /// Klucze są osobne dla operacji po ID Discord i po ID Shinden.
+        /// Odpowiedź przychodzi po zapisie TC; powtórka tej samej operacji z tym samym Idempotency-Key w ciągu 48 h
+        /// nie zmienia salda ponownie i zwraca Idempotent-Replayed: true. Klucze są osobne dla operacji po ID Discord i po ID Shinden.
         /// </remarks>
         /// <param name="id">id użytkownika discorda</param>
         /// <param name="value">liczba TC</param>
-        /// <param name="idempotencyKey">Opcjonalny identyfikator transakcji, do 64 znaków ASCII bez spacji.</param>
-        /// <response code="400">Nieprawidłowy Idempotency-Key.</response>
+        /// <param name="idempotencyKey">Wymagany identyfikator transakcji, do 64 znaków ASCII bez spacji.</param>
+        /// <response code="400">Brak lub nieprawidłowy Idempotency-Key.</response>
         /// <response code="404">User not found</response>
         /// <response code="409">Transakcja z tym kluczem jest w trakcie wykonywania.</response>
         /// <response code="422">Klucz został użyty z innym użytkownikiem lub inną kwotą.</response>
         /// <response code="500">Nie zapisano zmiany TC.</response>
-        /// <response code="503">Kolejka poleceń jest pełna.</response>
+        /// <response code="503">Kolejka poleceń jest pełna, ponów po czasie z nagłówka Retry-After.</response>
         /// <response code="504">Przekroczono czas oczekiwania; transakcja może nadal się wykonać.</response>
         [HttpPut("discord/{id}/tc"), Authorize(Policy = "Site")]
-        public async Task<IActionResult> ModifyPointsTCDiscordAsync(ulong id, [FromBody, Required]long value,
+        public Task<IActionResult> ModifyPointsTCDiscordAsync(ulong id, [FromBody, Required]long value,
             [FromHeader(Name = Services.Idempotency.KeyHeader)] string idempotencyKey = null)
+            => ModifyPointsTCWithKeyAsync(id, value, idempotencyKey, Database.Models.Analytics.TransferSource.ByDiscordId);
+
+        private async Task<IActionResult> ModifyPointsTCWithKeyAsync(ulong id, long value, string idempotencyKey, Database.Models.Analytics.TransferSource source)
         {
-            if (idempotencyKey != null || HttpContext?.Request.Headers.ContainsKey(Services.Idempotency.KeyHeader) == true)
-            {
-                if (!Services.Idempotency.IsValidKey(idempotencyKey))
-                    return "Invalid Idempotency-Key".ToResponse(400);
-                return await ModifyPointsTCOnceAsync(id, value, idempotencyKey, Database.Models.Analytics.TransferSource.ByDiscordId);
-            }
-
-            using (var db = CreateDatabaseContext())
-            {
-                var user = await db.Users.AsQueryable().FirstOrDefaultAsync(x => x.Id == id);
-                if (user == null)
-                {
-                    return "User not found!".ToResponse(404);
-                }
-
-                var exe = new Executable($"api-tc u{id} ({value})", new Func<Task>(async () =>
-                {
-                    using (var dbc = CreateDatabaseContext())
-                    {
-                        user = await dbc.GetUserOrCreateSimpleAsync(id);
-                        var beforeChange = user.TcCnt;
-                        user.TcCnt += value;
-
-                        dbc.TransferData.Add(new Database.Models.Analytics.TransferAnalytics()
-                        {
-                            Value = value,
-                            DiscordId = user.Id,
-                            Date = _time.Now(),
-                            ShindenId = user.Shinden,
-                            ValueBefore = beforeChange,
-                            ExpectedValue = user.TcCnt,
-                            Source = Database.Models.Analytics.TransferSource.ByDiscordId,
-                        });
-
-                        await dbc.SaveChangesAsync();
-
-                        QueryCache.ExpireTag(new string[] { CacheTags.User(user.Id) });
-                    }
-                }), id, Priority.High);
-
-                if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                {
-                    return "Command queue is full".ToResponse(503);
-                }
-
-                return "TC added!".ToResponse(200);
-            }
+            if (idempotencyKey == null)
+                return ApiResponses.KeyRequired();
+            if (!Services.Idempotency.IsValidKey(idempotencyKey))
+                return "Invalid Idempotency-Key".ToResponse(400);
+            return await ModifyPointsTCOnceAsync(id, value, idempotencyKey, source);
         }
 
         /// <summary>
         /// Zmiana ilości punktów TC użytkownika
         /// </summary>
         /// <remarks>
-        /// Z nagłówkiem Idempotency-Key odpowiedź przychodzi po zapisie TC; powtórka tej samej operacji w ciągu 48 h
-        /// nie zmienia salda ponownie i zwraca Idempotent-Replayed: true. Bez nagłówka każde żądanie dodaje TC jak wcześniej.
-        /// Klucze są osobne dla operacji po ID Discord i po ID Shinden.
+        /// Odpowiedź przychodzi po zapisie TC; powtórka tej samej operacji z tym samym Idempotency-Key w ciągu 48 h
+        /// nie zmienia salda ponownie i zwraca Idempotent-Replayed: true. Klucze są osobne dla operacji po ID Discord i po ID Shinden.
         /// </remarks>
         /// <param name="id">id użytkownika shindena</param>
         /// <param name="value">liczba TC</param>
-        /// <param name="idempotencyKey">Opcjonalny identyfikator transakcji, do 64 znaków ASCII bez spacji.</param>
-        /// <response code="400">Nieprawidłowy Idempotency-Key.</response>
+        /// <param name="idempotencyKey">Wymagany identyfikator transakcji, do 64 znaków ASCII bez spacji.</param>
+        /// <response code="400">Brak lub nieprawidłowy Idempotency-Key.</response>
         /// <response code="404">User not found</response>
         /// <response code="409">Transakcja z tym kluczem jest w trakcie wykonywania.</response>
         /// <response code="422">Klucz został użyty z innym użytkownikiem lub inną kwotą.</response>
         /// <response code="500">Nie zapisano zmiany TC.</response>
-        /// <response code="503">Kolejka poleceń jest pełna.</response>
+        /// <response code="503">Kolejka poleceń jest pełna, ponów po czasie z nagłówka Retry-After.</response>
         /// <response code="504">Przekroczono czas oczekiwania; transakcja może nadal się wykonać.</response>
         [HttpPut("shinden/{id}/tc"), Authorize(Policy = "Site")]
-        public async Task<IActionResult> ModifyPointsTCAsync(ulong id, [FromBody, Required]long value,
+        public Task<IActionResult> ModifyPointsTCAsync(ulong id, [FromBody, Required]long value,
             [FromHeader(Name = Services.Idempotency.KeyHeader)] string idempotencyKey = null)
-        {
-            if (idempotencyKey != null || HttpContext?.Request.Headers.ContainsKey(Services.Idempotency.KeyHeader) == true)
-            {
-                if (!Services.Idempotency.IsValidKey(idempotencyKey))
-                    return "Invalid Idempotency-Key".ToResponse(400);
-                return await ModifyPointsTCOnceAsync(id, value, idempotencyKey, Database.Models.Analytics.TransferSource.ByShindenId);
-            }
-
-            using (var db = CreateDatabaseContext())
-            {
-                var user = await db.Users.AsQueryable().FirstOrDefaultAsync(x => id != 0 && x.Shinden == id);
-                if (user == null)
-                {
-                    return "User not found!".ToResponse(404);
-                }
-
-                var exe = new Executable($"api-tc su{id} ({value})", new Func<Task>(async () =>
-                {
-                    using (var dbs = CreateDatabaseContext())
-                    {
-                        user = await dbs.Users.AsQueryable().FirstOrDefaultAsync(x => id != 0 && x.Shinden == id);
-                        if (user == null) return;
-
-                        var beforeChange = user.TcCnt;
-                        user.TcCnt += value;
-
-                        dbs.TransferData.Add(new Database.Models.Analytics.TransferAnalytics()
-                        {
-                            Value = value,
-                            DiscordId = user.Id,
-                            Date = _time.Now(),
-                            ShindenId = user.Shinden,
-                            ValueBefore = beforeChange,
-                            ExpectedValue = user.TcCnt,
-                            Source = Database.Models.Analytics.TransferSource.ByShindenId,
-                        });
-
-                        await dbs.SaveChangesAsync();
-
-                        QueryCache.ExpireTag(new string[] { CacheTags.User(user.Id) });
-                    }
-                }), user.Id, Priority.High);
-
-                if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                {
-                    return "Command queue is full".ToResponse(503);
-                }
-
-                return "TC added!".ToResponse(200);
-            }
-        }
+            => ModifyPointsTCWithKeyAsync(id, value, idempotencyKey, Database.Models.Analytics.TransferSource.ByShindenId);
 
         private async Task<IActionResult> ModifyPointsTCOnceAsync(ulong id, long value, string key, Database.Models.Analytics.TransferSource source)
         {
@@ -784,7 +612,7 @@ namespace Sanakan.Api.Controllers
                 }), discordId, Priority.High);
 
                 if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                    return "Command queue is full".ToResponse(503);
+                    return ApiResponses.QueueFull(Response);
                 handedOff = true;
 
                 if (!await exe.WaitAsync(Executable.ApiMaxWait))

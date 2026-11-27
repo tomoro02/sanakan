@@ -28,13 +28,6 @@ namespace Sanakan.Services
 
     public sealed record TopEntry(ulong UserId, string Value);
 
-    public enum SaveResult
-    {
-        Error,
-        BadUrl,
-        Success
-    }
-
     public enum FColor : uint
     {
         None = 0x000000,
@@ -119,7 +112,9 @@ namespace Sanakan.Services
             _exe = exe;
             _img = img;
 
-#if !DEBUG
+            if (BuildInfo.IsDebug)
+                return;
+
             _timer = new Timer(async _ =>
             {
                 try
@@ -134,7 +129,6 @@ namespace Sanakan.Services
             null,
             TimeSpan.FromMinutes(5),
             TimeSpan.FromMinutes(10));
-#endif
         }
 
         private async Task CyclicCheckAsync()
@@ -201,7 +195,7 @@ namespace Sanakan.Services
                     if (save)
                         await db.SaveChangesAsync();
                 }
-            }));
+            }), reason: "auto:subskrypcje");
 
             await _exe.TryAdd(task, TimeSpan.FromSeconds(1));
         }
@@ -293,8 +287,9 @@ namespace Sanakan.Services
 
         private async Task<List<TopEntry>> LoadTopUsersAsync(Database.DatabaseContext db, TopType type)
         {
+            // ties keep the order the dropped single-column indexes gave them
             var users = await OrderUsersByTop(db.Users.AsQueryable().Include(x => x.GameDeck).Where(x => x.Id != FakeUserId).AsNoTracking(), type)
-                .Take(TopSize).ToListAsync();
+                .ThenByDescending(x => (long)x.Id).Take(TopSize).ToListAsync();
 
             var ids = users.Select(x => x.Id).ToList();
             var cards = db.Cards.AsQueryable().AsNoTracking();
@@ -403,147 +398,112 @@ namespace Sanakan.Services
             }
         }
 
-        public async Task<SixLabors.ImageSharp.Image> GetProfileImageAsync(SocketGuildUser user, Database.Models.User botUser, long topPosition)
+        private Profiles.ProfileStore _store;
+        public Profiles.ProfileStore Store => _store ??= new Profiles.ProfileStore(_img, _time);
+
+        // the colour of the account's highest role on the guild, grey without one
+        public static string RoleColorHex(IUser account)
         {
-            global::Sanakan.ShindenCompat.Models.IUserInfo shindenUser = null;
+            var color = (account as SocketGuildUser)?.Roles.OrderByDescending(x => x.Position).FirstOrDefault()?.Colors.PrimaryColor ?? Color.Default;
+            if (color == Color.Default)
+                color = Color.DarkerGrey;
+            return "#" + color.RawValue.ToString("X6");
+        }
+
+        private async Task<T> FromShindenAsync<T>(string what, Func<Task<T>> request) where T : class
+        {
+            try
+            {
+                return await request();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError($"Profile: shinden {what}: {ex.Message}");
+                return null;
+            }
+        }
+
+        // what the profile of layers shows of a player; the user needs its deck with all cards
+        public async Task<Profiles.ProfileRenderData> GetLayeredDataAsync(Database.Models.User botUser, Profiles.ProfileLayout layout, IUser account, long topPosition,
+            IReadOnlyDictionary<long, string> pictures = null)
+        {
+            var deck = botUser.GameDeck;
+            var cards = deck?.Cards?.ToList() ?? new List<Card>();
+            var lists = layout.LayersOf<Profiles.ListPanelLayer>().Where(x => !x.Hidden).ToList();
+            var wantsRecent = lists.Where(x => x.Recent > 0).ToList();
+
+            ShindenCompat.Models.IUserInfo shinden = null;
+            List<ShindenCompat.Models.ILastWatched> watched = null;
+            List<ShindenCompat.Models.ILastReaded> read = null;
             if (botUser.Shinden != 0)
             {
-                try
-                {
-                    var response = await _shClient.User.GetAsync(botUser.Shinden);
-                    if (response.IsSuccessStatusCode())
-                        shindenUser = response.Body;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError($"Profile: shinden user {botUser.Shinden}: {ex.Message}");
-                }
+                var info = FromShindenAsync("user", async () => { var r = await _shClient.User.GetAsync(botUser.Shinden); return r.IsSuccessStatusCode() ? r.Body : null; });
+                var lastWatched = wantsRecent.Any(x => !x.Manga)
+                    ? FromShindenAsync("last watched", async () => { var r = await _shClient.User.GetLastWatchedAsync(botUser.Shinden, 50); return r.IsSuccessStatusCode() ? r.Body : null; })
+                    : Task.FromResult<List<ShindenCompat.Models.ILastWatched>>(null);
+                var lastRead = wantsRecent.Any(x => x.Manga)
+                    ? FromShindenAsync("last read", async () => { var r = await _shClient.User.GetLastReadedAsync(botUser.Shinden, 50); return r.IsSuccessStatusCode() ? r.Body : null; })
+                    : Task.FromResult<List<ShindenCompat.Models.ILastReaded>>(null);
+                await Task.WhenAll(info, lastWatched, lastRead);
+                (shinden, watched, read) = (await info, await lastWatched, await lastRead);
             }
 
-            return await _img.GetUserProfileAsync(shindenUser, botUser, user.GetUserOrDefaultAvatarUrl(true),
-                topPosition, user.GetUserNickInGuild(), user.Roles.OrderByDescending(x => x.Position).FirstOrDefault()?.Color ?? Discord.Color.DarkerGrey);
-        }
+            var level = botUser.Level;
+            var from = ExperienceManager.CalculateExpForLevel(level);
+            var to = ExperienceManager.CalculateExpForLevel(level + 1);
+            var progress = to > from ? Math.Clamp((botUser.ExpCnt - from) / (double)(to - from), 0, 1) : 0;
 
-        private static readonly TimeSpan ReuseSentImage = TimeSpan.FromHours(12);
-        private readonly ConcurrentDictionary<string, (DateTime Written, string Link, DateTime Sent)> _sentImages
-            = new ConcurrentDictionary<string, (DateTime, string, DateTime)>();
+            var karma = deck == null ? Profiles.KarmaLook.None
+                : deck.CanCreateDemon() ? Profiles.KarmaLook.Demon
+                : deck.CanCreateAngel() ? Profiles.KarmaLook.Angel
+                : deck.IsNeutral() ? Profiles.KarmaLook.Neutral : Profiles.KarmaLook.None;
 
-        // the code of the profile with links to its own pictures, each one the bot saved sent to the trash channel;
-        // with reuse a picture sent in the last 12 hours and not changed since keeps its link (Discord's last 24 hours)
-        public async Task<ProfileCode> GetProfileCodeWithImagesAsync(Database.Models.User user, ITextChannel trash, bool reuse)
-        {
-            var code = ProfileCode.FromUser(user);
-            var current = new List<(ProfileImage Image, string Uri)>
+            var byId = cards.GroupBy(x => x.Id).ToDictionary(x => x.Key, x => x.First());
+            pictures ??= new Dictionary<long, string>();
+
+            return new Profiles.ProfileRenderData
             {
-                (ProfileImage.Background, user.BackgroundProfileUri),
-                (ProfileImage.Overlay, user.CustomProfileOverlayUrl),
-                (ProfileImage.Premium, user.PremiumCustomProfileOverlayUrl),
+                Nick = account?.GetUserNickInGuild() ?? shinden?.Name ?? "",
+                Rank = botUser.Id == 1 ? "Safeguard" : shinden?.Rank ?? "",
+                AvatarUrl = account?.GetUserOrDefaultAvatarUrl(true),
+                RoleColor = RoleColorHex(account),
+                Top = topPosition,
+                Level = level,
+                LevelProgress = progress,
+                Messages = botUser.MessagesCnt,
+                Sc = botUser.ScCnt,
+                Tc = botUser.TcCnt,
+                Ac = botUser.AcCnt,
+                Ct = deck?.CTCnt ?? 0,
+                Pc = deck?.PVPCoins ?? 0,
+                Cards = cards.Count,
+                Limit = deck?.MaxNumberOfCards ?? 0,
+                Karma = karma,
+                Rarities = cards.Where(x => !x.FromFigure).GroupBy(x => x.Rarity).ToDictionary(x => x.Key, x => x.Count()),
+                Ultimates = cards.Count(x => x.FromFigure),
+                CustomImages = cards.Count(x => !string.IsNullOrEmpty(x.CustomImage)),
+                CustomBorders = cards.Count(x => !string.IsNullOrEmpty(x.CustomBorder)),
+                Waifu = deck != null && (deck.Waifu != 0 || deck.PremiumWaifu != 0) ? deck.GetWaifuCard() : null,
+                Gallery = deck == null ? new List<Card>() : _img.ProfileGalleryCards(botUser, 12),
+                Card = id => byId.TryGetValue(id, out var card) ? card : null,
+                Anime = ImageProcessing.ToProfileAnime(shinden?.ListStats, watched),
+                Manga = ImageProcessing.ToProfileManga(shinden?.ListStats, read),
+                ImagePath = id => pictures.TryGetValue(id, out var path) ? path : null,
             };
-            if (ProfileConfig.StyleNeedsImage(user.ProfileType))
-                current.Add((ProfileImage.Style, user.StatsReplacementProfileUri));
-
-            foreach (var (image, uri) in current)
-            {
-                var link = await ImageLinkAsync(trash, uri, image, reuse);
-                if (link != null)
-                    code.Images[image] = link;
-            }
-            return code;
         }
 
-        // the bot's own pictures (the default background) are no image of the account; a picture still kept
-        // as a link of another site (set before the bot saved them) goes to the trash channel too, as Profilator
-        // shows only Discord's pictures, and is left out once the link is dead
-        private async Task<string> ImageLinkAsync(ITextChannel trash, string uri, ProfileImage image, bool reuse)
+        public List<Card> GalleryCards(Database.Models.User botUser, int count) => _img.ProfileGalleryCards(botUser, count);
+
+        public static async Task<Dictionary<long, string>> GetPicturePathsAsync(Database.DatabaseContext db, ulong userId)
+            => (await Profiles.ProfileStore.GetPicturesAsync(db, userId)).ToDictionary(x => (long)x.Id, x => x.File);
+
+        // the profile of layers of a player as stored, converted from the old one on the way; the user needs its deck with all cards
+        public async Task<SixLabors.ImageSharp.Image> GetLayeredProfileImageAsync(Database.DatabaseContext db, Database.Models.User botUser, IUser account, long topPosition,
+            Profiles.ProfileLayout layout = null)
         {
-            if (string.IsNullOrEmpty(uri) || uri.StartsWith(Dir.GetResource(""), StringComparison.Ordinal))
-                return null;
-
-            var local = Dir.IsLocal(uri);
-            if (local ? !File.Exists(uri) : !Uri.TryCreate(uri, UriKind.Absolute, out _))
-                return null;
-
-            var written = local ? File.GetLastWriteTimeUtc(uri) : DateTime.MinValue;
-            var now = _time.Now();
-            if (reuse && _sentImages.TryGetValue(uri, out var sent) && sent.Written == written && now - sent.Sent < ReuseSentImage)
-                return sent.Link;
-
-            var path = local ? uri : Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.webp");
-            try
-            {
-                if (!local)
-                {
-                    var (width, height, stretch) = image switch
-                    {
-                        ProfileImage.Background => (750, 160, true),
-                        ProfileImage.Style => (750, 340, false),
-                        ProfileImage.Overlay => (750, 402, false),
-                        _ => (750, 500, false),
-                    };
-                    if (await SaveProfileImageAsync(uri, path, width, height, stretch) != SaveResult.Success || !File.Exists(path))
-                        return null;
-                }
-
-                var message = await trash.SendFileAsync(path);
-                var link = message.Attachments.FirstOrDefault()?.Url;
-                if (link != null)
-                    _sentImages[uri] = (written, link, now);
-                return link;
-            }
-            catch (Exception)
-            {
-                return null;
-            }
-            finally
-            {
-                if (!local && File.Exists(path))
-                    File.Delete(path);
-            }
-        }
-
-        public async Task<SaveResult> SaveProfileAndStyleImageAsync(string imgUrl, string pathTop, int widthTop, int heightTop, string pathBot, int widthBot, int heightBot)
-        {
-            if (string.IsNullOrEmpty(imgUrl))
-                return SaveResult.BadUrl;
-
-            var (isImage, _) = await _img.IsUrlToImageAsync(imgUrl);
-            if (!isImage)
-                return SaveResult.BadUrl;
-
-            try
-            {
-                if (File.Exists(pathTop)) File.Delete(pathTop);
-                if (File.Exists(pathBot)) File.Delete(pathBot);
-                await _img.SplitImageToBackgroundAndStyleAsync(imgUrl, pathTop, new SixLabors.ImageSharp.Size(widthTop, heightTop), pathBot, new SixLabors.ImageSharp.Size(widthBot, heightBot));
-            }
-            catch (Exception)
-            {
-                return SaveResult.Error;
-            }
-
-            return SaveResult.Success;
-        }
-
-        public async Task<SaveResult> SaveProfileImageAsync(string imgUrl, string path, int width = 0, int height = 0, bool streach = false)
-        {
-            if (string.IsNullOrEmpty(imgUrl))
-                return SaveResult.BadUrl;
-
-            var (isImage, _) = await _img.IsUrlToImageAsync(imgUrl);
-            if (!isImage)
-                return SaveResult.BadUrl;
-
-            try
-            {
-                if (File.Exists(path)) File.Delete(path);
-                await _img.SaveImageFromUrlAsync(imgUrl, path, new SixLabors.ImageSharp.Size(width, height), streach);
-            }
-            catch (Exception)
-            {
-                return SaveResult.Error;
-            }
-
-            return SaveResult.Success;
+            layout ??= (await Store.LoadAsync(db, botUser)).Layout;
+            var data = await GetLayeredDataAsync(botUser, layout, account, topPosition, await GetPicturePathsAsync(db, botUser.Id));
+            return await _img.GetLayeredProfileAsync(layout, data);
         }
     }
 }

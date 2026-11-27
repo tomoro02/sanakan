@@ -36,13 +36,14 @@ namespace Sanakan.Services
             _executor = exe;
             _time = time;
 
-#if !DEBUG
+            if (BuildInfo.IsDebug)
+                return;
+
             _client.LeftGuild += BotLeftGuildAsync;
             _client.UserJoined += UserJoinedAsync;
             _client.UserBanned += UserBannedAsync;
             _client.UserLeft += UserLeftAsync;
             _cleanupTimer = new Timer(_ => _ = RemoveLeftUsersAsync(), null, UntilNextCleanup(time.Now()), Timeout.InfiniteTimeSpan);
-#endif
         }
 
         private async Task UserBannedAsync(SocketUser user, SocketGuild guild)
@@ -235,7 +236,7 @@ namespace Sanakan.Services
                         {
                             using (var db = new Database.DatabaseContext(_config))
                             {
-                                await db.RemoveUserLeftBeforeAsync(userId, cutoff);
+                                await db.RemoveUserLeftBeforeAsync(userId, cutoff, _time);
                             }
                         }
                         catch (Exception ex)
@@ -244,7 +245,7 @@ namespace Sanakan.Services
                         }
                     });
 
-                    await _executor.TryAdd(new Executable("delete user", removeTask, userId, Priority.High), TimeSpan.FromSeconds(1));
+                    await _executor.TryAdd(new Executable("delete user", removeTask, userId, Priority.High, "auto:usunięcie gracza"), TimeSpan.FromSeconds(1));
                 }
             }
             catch (Exception ex)

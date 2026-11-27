@@ -11,6 +11,7 @@ using Sanakan.Api.Models;
 using Sanakan.Config;
 using Sanakan.Database.Models;
 using Sanakan.Extensions;
+using Sanakan.Services;
 using Sanakan.Services.Executor;
 using Sanakan.Services.PocketWaifu;
 using Sanakan.Services.Session;
@@ -30,6 +31,7 @@ namespace Sanakan.Api.Controllers
         public const int MaxTagNameLength = 100;
         public const int MaxExchangeConditionsLength = 2000;
         public const int MaxCardsPerOperation = 1000;
+        public const int MaxTitleLookupsPerRequest = 50;
 
         private static readonly TagType[] _defaultTags = new[]
         {
@@ -42,8 +44,9 @@ namespace Sanakan.Api.Controllers
         private readonly TagHelper _tags;
         private readonly Waifu _waifu;
         private readonly SessionManager _sessions;
+        private readonly Shinden _shinden;
 
-        public PlayerController(IConfig config, ISystemTime time, IExecutor executor, TagHelper tags, Waifu waifu, SessionManager sessions)
+        public PlayerController(IConfig config, ISystemTime time, IExecutor executor, TagHelper tags, Waifu waifu, SessionManager sessions, Shinden shinden)
         {
             _config = config;
             _time = time;
@@ -51,6 +54,7 @@ namespace Sanakan.Api.Controllers
             _tags = tags;
             _waifu = waifu;
             _sessions = sessions;
+            _shinden = shinden;
         }
 
         /// <summary>
@@ -88,7 +92,8 @@ namespace Sanakan.Api.Controllers
         /// <returns>pakiety, numer odpowiada numerowi w api/waifu/boosterpack/open/{numer}</returns>
         [HttpGet("boosterpacks"), ProducesResponseType(typeof(List<UserBoosterPack>), 200)]
         public Task<IActionResult> GetUserBoosterPacksAsync()
-            => WithCachedPlayerAsync(user => Waifu.OrderPacksForNumbering(user.GameDeck.BoosterPacks).Select((x, i) => UserBoosterPack.From(x, i + 1)).ToList());
+            => WithPlayerAsync(q => q.Include(x => x.GameDeck).ThenInclude(x => x.BoosterPacks),
+                user => Waifu.OrderPacksForNumbering(user.GameDeck.BoosterPacks).Select((x, i) => UserBoosterPack.From(x, i + 1)).ToList());
 
         /// <summary>
         /// Pobiera listę przedmiotów użytkownika
@@ -96,42 +101,104 @@ namespace Sanakan.Api.Controllers
         /// <returns>przedmioty, numer odpowiada numerowi w poleceniach bota</returns>
         [HttpGet("items"), ProducesResponseType(typeof(List<UserItem>), 200)]
         public Task<IActionResult> GetUserItemsAsync()
-            => WithCachedPlayerAsync(user => user.GetAllItems().Select((x, i) => UserItem.From(x, i + 1)).ToList());
+            => WithPlayerAsync(q => q.Include(x => x.GameDeck).ThenInclude(x => x.Items), user => user.GetAllItems().Select((x, i) => UserItem.From(x, i + 1)).ToList());
 
         /// <summary>
         /// Pobiera postęp misji dziennych i tygodniowych
         /// </summary>
         [HttpGet("missions"), ProducesResponseType(typeof(UserMissions), 200)]
         public Task<IActionResult> GetMissionsAsync()
-            => WithCachedPlayerAsync(user => UserMissions.From(user, _time.Now()));
+            => WithPlayerAsync(q => q.Include(x => x.TimeStatuses), user => UserMissions.From(user, _time.Now()));
 
         /// <summary>
         /// Pobiera dzienne limity i czasy odnowienia (drobne, zaskórniaki, karta+, rynek, PvP, pakiety, druciarstwo)
         /// </summary>
         [HttpGet("limits"), ProducesResponseType(typeof(UserLimits), 200)]
         public Task<IActionResult> GetLimitsAsync()
-            => WithCachedPlayerAsync(user => UserLimits.From(user, _time.Now(), _config.Get().PacksPerDay));
+            => WithPlayerAsync(q => q.Include(x => x.TimeStatuses).Include(x => x.GameDeck).ThenInclude(x => x.Cards.Where(c => c.FromFigure)),
+                user => UserLimits.From(user, _time.Now(), _config.Get().PacksPerDay));
 
         /// <summary>
         /// Pobiera aktywną talię, jej moc i informację czy można grać w PvP
         /// </summary>
         [HttpGet("deck"), ProducesResponseType(typeof(UserDeck), 200)]
         public Task<IActionResult> GetDeckAsync()
-            => WithCachedPlayerAsync(user => UserDeck.From(user, _time.Now()));
+            => WithPlayerAsync(q => q.Include(x => x.TimeStatuses).Include(x => x.GameDeck).ThenInclude(x => x.Cards.Where(c => c.Active)),
+                user => UserDeck.From(user, _time.Now()));
 
         /// <summary>
         /// Pobiera własną listę życzeń (również gdy jest prywatna)
         /// </summary>
+        /// <param name="titleCharacters">
+        /// czy dołączyć do wpisów title postacie z tych tytułów; tytuły z pamięci podręcznej (do 8 h) są zawsze dołączane,
+        /// z shindena pobieranych jest najwyżej 50 kolejnych, reszta trafia do skippedTitles
+        /// </param>
         [HttpGet("wishlist"), ProducesResponseType(typeof(UserWishlist), 200)]
-        public Task<IActionResult> GetWishlistAsync()
-            => WithCachedPlayerAsync(user => UserWishlist.From(user.GameDeck));
+        public async Task<IActionResult> GetWishlistAsync([FromQuery] bool titleCharacters = false)
+        {
+            var result = await WithPlayerAsync(q => q.Include(x => x.GameDeck).ThenInclude(x => x.Wishes), user => UserWishlist.From(user.GameDeck));
+            if (!titleCharacters || result is not OkObjectResult { Value: UserWishlist wishlist } || !TryGetDiscordId(out var discordId))
+                return result;
+
+            wishlist.SkippedTitles = new List<ulong>();
+            var titles = wishlist.Entries.Where(x => x.Type == WishlistObjectType.Title).ToList();
+            if (titles.Count == 0)
+                return result;
+
+            var ids = new List<ulong>();
+            var fromShinden = 0;
+            foreach (var id in titles.Select(x => x.ObjectId).Distinct())
+            {
+                if (_shinden.HasFreshCharactersFromTitle(id) || fromShinden++ < MaxTitleLookupsPerRequest)
+                    ids.Add(id);
+                else
+                    wishlist.SkippedTitles.Add(id);
+            }
+
+            var owned = await GetOwnedCharactersAsync(discordId);
+            var lookups = await BoundedParallel.SelectAsync(ids, BoundedParallel.ShindenLookups, _shinden.GetCharactersFromTitleAsync);
+            var byTitle = ids.Zip(lookups).Where(x => x.Second != null).ToDictionary(x => x.First, x => x.Second);
+
+            foreach (var entry in titles)
+            {
+                if (byTitle.TryGetValue(entry.ObjectId, out var relations))
+                    entry.Characters = UserTitleCharacter.From(relations, owned);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Pobiera postacie z tytułu (dowolnego, nie tylko z listy życzeń) wraz z informacją, czy użytkownik ma już ich karty
+        /// </summary>
+        /// <param name="id">id tytułu na shinden</param>
+        /// <response code="404">Title not found</response>
+        /// <response code="503">Can't connect to shinden, retry after the Retry-After header</response>
+        [HttpGet("titles/{id}/characters"), ProducesResponseType(typeof(List<UserTitleCharacter>), 200)]
+        public async Task<IActionResult> GetTitleCharactersAsync(ulong id)
+        {
+            if (!TryGetDiscordId(out var discordId))
+                return NoClaim();
+
+            var (relations, notFound) = await _shinden.GetCharactersFromTitleWithStatusAsync(id);
+            if (relations == null)
+                return notFound ? "Title not found!".ToResponse(404) : ApiResponses.ShindenUnavailable(Response);
+
+            return Ok(UserTitleCharacter.From(relations, await GetOwnedCharactersAsync(discordId)));
+        }
+
+        private async Task<HashSet<ulong>> GetOwnedCharactersAsync(ulong discordId)
+        {
+            using (var db = new Database.DatabaseContext(_config))
+                return await db.GetOwnedCharactersAsync(discordId);
+        }
 
         /// <summary>
         /// Pobiera figurki i ich części
         /// </summary>
         [HttpGet("figures"), ProducesResponseType(typeof(List<UserFigure>), 200)]
         public Task<IActionResult> GetFiguresAsync()
-            => WithCachedPlayerAsync(user => user.GameDeck.Figures.Select(UserFigure.From).ToList());
+            => WithPlayerAsync(q => q.Include(x => x.GameDeck).ThenInclude(x => x.Figures), user => user.GameDeck.Figures.Select(UserFigure.From).ToList());
 
         /// <summary>
         /// Pobiera własne i domyślne oznaczenia wraz z liczbą oznaczonych kart
@@ -144,7 +211,7 @@ namespace Sanakan.Api.Controllers
 
             using (var db = new Database.DatabaseContext(_config))
             {
-                var user = await db.GetCachedFullUserAsync(discordId);
+                var user = await db.GetUserWithDeckAsync(discordId);
                 if (user == null)
                     return "User not found!".ToResponse(404);
 
@@ -152,7 +219,8 @@ namespace Sanakan.Api.Controllers
                 var ordered = user.GameDeck.TagsOrder == TagsOrder.Alphabetically
                     ? custom.OrderBy(x => x.Name).ThenBy(x => x.Id) : custom.OrderBy(x => x.Id);
 
-                var counts = user.GameDeck.Cards.SelectMany(x => x.Tags).GroupBy(x => x.Id).ToDictionary(x => x.Key, x => (long)x.Count());
+                var counts = (await db.Cards.AsQueryable().Where(x => x.GameDeckId == discordId).SelectMany(x => x.Tags).GroupBy(x => x.Id)
+                    .Select(x => new { x.Key, Count = x.LongCount() }).ToListAsync()).ToDictionary(x => x.Key, x => x.Count);
                 long CountOf(ulong id) => counts.TryGetValue(id, out var c) ? c : 0;
 
                 return Ok(new UserTags
@@ -170,8 +238,10 @@ namespace Sanakan.Api.Controllers
         /// </summary>
         /// <param name="name">nazwa (bez spacji)</param>
         /// <response code="400">Invalid tag name</response>
-        /// <response code="409">Tag already exists / too similar to default tag</response>
-        /// <response code="406">Tag limit reached</response>
+        /// <response code="409">
+        /// Pole code: tag_exists (details.tagId - istniejące oznaczenie o tej nazwie, np. po powtórzeniu żądania),
+        /// tag_too_similar (za podobne do domyślnego) albo tag_limit (osiągnięto limit oznaczeń)
+        /// </response>
         [HttpPost("tags"), ProducesResponseType(typeof(UserTag), 201)]
         public Task<IActionResult> CreateTagAsync([FromBody] string name)
         {
@@ -180,15 +250,16 @@ namespace Sanakan.Api.Controllers
 
             return RunAsPlayerAsync("tag-create", async (db, discordId) =>
             {
-                var buser = await db.GetUserOrCreateSimpleAsync(discordId);
+                var buser = await db.GetUserOrCreateSimpleAsync(discordId, _time);
+                var existing = buser.GameDeck.Tags.FirstOrDefault(x => x.Name.Equals(name, StringComparison.CurrentCultureIgnoreCase));
+                if (existing != null)
+                    return TagExists(existing);
+
                 if (buser.GameDeck.MaxNumberOfTags <= buser.GameDeck.Tags.Count)
-                    return "Tag limit reached!".ToResponse(406);
+                    return ApiResponses.Conflict(TagLimitCode, "Tag limit reached!");
 
                 if (_tags.IsSimilar(name))
-                    return "Tag is too similar to default tag!".ToResponse(409);
-
-                if (buser.GameDeck.Tags.Any(x => x.Name.Equals(name, StringComparison.CurrentCultureIgnoreCase)))
-                    return "Tag already exists!".ToResponse(409);
+                    return TagTooSimilar();
 
                 var tag = new Tag { Name = name };
                 buser.GameDeck.Tags.Add(tag);
@@ -205,7 +276,7 @@ namespace Sanakan.Api.Controllers
         /// <param name="name">nowa nazwa (bez spacji)</param>
         /// <response code="400">Invalid tag name</response>
         /// <response code="404">Tag not found</response>
-        /// <response code="409">Tag already exists / too similar to default tag</response>
+        /// <response code="409">Pole code: tag_exists (details.tagId - inne oznaczenie o tej nazwie) albo tag_too_similar</response>
         [HttpPut("tags/{id}")]
         public Task<IActionResult> RenameTagAsync(ulong id, [FromBody] string name)
         {
@@ -214,16 +285,17 @@ namespace Sanakan.Api.Controllers
 
             return RunAsPlayerAsync("tag-rename", async (db, discordId) =>
             {
-                var buser = await db.GetUserOrCreateSimpleAsync(discordId);
+                var buser = await db.GetUserOrCreateSimpleAsync(discordId, _time);
                 var tag = buser.GameDeck.Tags.FirstOrDefault(x => x.Id == id);
                 if (tag == null)
                     return "Tag not found!".ToResponse(404);
 
                 if (_tags.IsSimilar(name))
-                    return "Tag is too similar to default tag!".ToResponse(409);
+                    return TagTooSimilar();
 
-                if (buser.GameDeck.Tags.Any(x => x.Id != id && x.Name.Equals(name, StringComparison.CurrentCultureIgnoreCase)))
-                    return "Tag already exists!".ToResponse(409);
+                var other = buser.GameDeck.Tags.FirstOrDefault(x => x.Id != id && x.Name.Equals(name, StringComparison.CurrentCultureIgnoreCase));
+                if (other != null)
+                    return TagExists(other);
 
                 tag.Name = name;
                 await db.SaveChangesAsync();
@@ -241,7 +313,7 @@ namespace Sanakan.Api.Controllers
         public Task<IActionResult> DeleteTagAsync(ulong id)
             => RunAsPlayerAsync("tag-delete", async (db, discordId) =>
             {
-                var buser = await db.GetUserOrCreateSimpleAsync(discordId);
+                var buser = await db.GetUserOrCreateSimpleAsync(discordId, _time);
                 var tag = buser.GameDeck.Tags.FirstOrDefault(x => x.Id == id);
                 if (tag == null)
                     return "Tag not found!".ToResponse(404);
@@ -260,7 +332,7 @@ namespace Sanakan.Api.Controllers
         public Task<IActionResult> SetTagsOrderAsync([FromBody] TagsOrder order)
             => RunAsPlayerAsync("tag-order", async (db, discordId) =>
             {
-                var buser = await db.GetUserOrCreateSimpleAsync(discordId);
+                var buser = await db.GetUserOrCreateSimpleAsync(discordId, _time);
                 buser.GameDeck.TagsOrder = order;
                 await db.SaveChangesAsync();
 
@@ -304,7 +376,7 @@ namespace Sanakan.Api.Controllers
 
             return RunAsPlayerAsync("exchange-conditions", async (db, discordId) =>
             {
-                var buser = await db.GetUserOrCreateSimpleAsync(discordId);
+                var buser = await db.GetUserOrCreateSimpleAsync(discordId, _time);
                 buser.GameDeck.ExchangeConditions = string.IsNullOrWhiteSpace(conditions) ? null : conditions;
                 await db.SaveChangesAsync();
 
@@ -330,7 +402,7 @@ namespace Sanakan.Api.Controllers
                 if (owned.Count != unique.Count)
                     return "Some cards are not yours!".ToResponse(400);
 
-                var buser = await db.GetUserOrCreateSimpleAsync(discordId);
+                var buser = await db.GetUserOrCreateSimpleAsync(discordId, _time);
                 buser.GameDeck.GalleryOrderedIds = string.Join(" ", unique);
                 await db.SaveChangesAsync();
 
@@ -342,8 +414,9 @@ namespace Sanakan.Api.Controllers
         /// Ustawia ulubioną postać na profilu (0 - reset)
         /// </summary>
         /// <param name="wid">WID posiadanej karty z postacią (karta nie może być w klatce)</param>
+        /// <response code="200">Waifu changed / reset / unchanged (the character was already set)</response>
         /// <response code="404">Card not found or in cage</response>
-        /// <response code="409">Character already set / User is in an exchange</response>
+        /// <response code="409">User is in an exchange</response>
         [HttpPut("waifu/{wid}")]
         public Task<IActionResult> SetWaifuAsync(ulong wid)
             => RunAsPlayerAsync("waifu", async (db, discordId) =>
@@ -351,7 +424,10 @@ namespace Sanakan.Api.Controllers
                 if (_sessions.SessionExist(discordId, typeof(ExchangeSession)))
                     return "User is in an exchange!".ToResponse(409);
 
-                var buser = await db.GetUserOrCreateAsync(discordId);
+                var buser = await db.GetUserOrCreateWithCardsAsync(discordId, _time, wid);
+                var waifuCharacter = buser.GameDeck.Waifu;
+                if (waifuCharacter != 0)
+                    await db.LoadCardsAsync(buser.GameDeck, x => x.Character == waifuCharacter);
                 if (wid == 0)
                 {
                     if (buser.GameDeck.Waifu != 0)
@@ -369,7 +445,7 @@ namespace Sanakan.Api.Controllers
                     return "Card not found or in cage!".ToResponse(404);
 
                 if (buser.GameDeck.Waifu == card.Character)
-                    return "Character already set!".ToResponse(409);
+                    return "Waifu unchanged!".ToResponse(200);
 
                 LowerPreviousWaifusAffection(buser);
                 buser.GameDeck.Waifu = card.Character;
@@ -436,14 +512,16 @@ namespace Sanakan.Api.Controllers
             return null;
         }
 
-        private async Task<IActionResult> WithCachedPlayerAsync<T>(Func<User, T> map)
+        // the read endpoints load the user and the deck row with only the parts they show
+        private async Task<IActionResult> WithPlayerAsync<T>(Func<IQueryable<User>, IQueryable<User>> parts, Func<User, T> map)
         {
             if (!TryGetDiscordId(out var discordId))
                 return NoClaim();
 
             using (var db = new Database.DatabaseContext(_config))
             {
-                var user = await db.GetCachedFullUserAsync(discordId);
+                var user = await parts(db.Users.AsQueryable().Where(x => x.Id == discordId).Include(x => x.GameDeck))
+                    .AsNoTracking().AsSplitQuery().FirstOrDefaultAsync();
                 if (user == null)
                     return "User not found!".ToResponse(404);
 
@@ -473,7 +551,7 @@ namespace Sanakan.Api.Controllers
             }), discordId);
 
             if (!await _executor.TryAdd(exe, TimeSpan.FromSeconds(1)))
-                return "Command queue is full".ToResponse(503);
+                return ApiResponses.QueueFull(Response);
 
             if (!await exe.WaitAsync(Executable.ApiMaxWait))
                 return "Command timed out".ToResponse(504);
@@ -490,5 +568,13 @@ namespace Sanakan.Api.Controllers
         }
 
         private static IActionResult NoClaim() => "The appropriate claim was not found".ToResponse(403);
+
+        public const string TagExistsCode = "tag_exists";
+        public const string TagTooSimilarCode = "tag_too_similar";
+        public const string TagLimitCode = "tag_limit";
+
+        private static IActionResult TagExists(Tag tag) => ApiResponses.Conflict(TagExistsCode, "Tag already exists!", new { tagId = tag.Id });
+
+        private static IActionResult TagTooSimilar() => ApiResponses.Conflict(TagTooSimilarCode, "Tag is too similar to default tag!");
     }
 }

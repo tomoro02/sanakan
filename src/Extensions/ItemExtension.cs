@@ -31,6 +31,8 @@ namespace Sanakan.Extensions
                     return "Dodaje nowy pakiet z dwiema losowymi kartami.\n\nWykluczone jakości to: SS, S i A.";
                 case ItemType.BigRandomBoosterPackE:
                     return "Dodaje nowy pakiet z dwudziestoma losowymi kartami.\n\nWykluczone jakości to: SS i S.";
+                case ItemType.SeasonBoosterPack:
+                    return "Dodaje nowy pakiet z dwiema losowymi kartami postaci z obecnego sezonu anime, sezon ustala się przy zakupie.";
                 case ItemType.RandomTitleBoosterPackSingleE:
                     return "Dodaje nowy pakiet z dwiema losowymi, niewymienialnymi kartami z tytułu podanego przez kupującego.\n\nWykluczone jakości to: SS i S.";
                 case ItemType.AffectionRecoverySmall:
@@ -203,6 +205,8 @@ namespace Sanakan.Extensions
                     return "Może i nie tani ale za to duży pakiet kart";
                 case ItemType.RandomTitleBoosterPackSingleE:
                     return "Pakiet losowych kart z tytułu";
+                case ItemType.SeasonBoosterPack:
+                    return "Pakiet kart z sezonu";
                 case ItemType.AffectionRecoverySmall:
                     return $"Banan w czekoladzie{quality}";
                 case ItemType.RandomNormalBoosterPackB:
@@ -593,6 +597,7 @@ namespace Sanakan.Extensions
                 case ItemType.RandomNormalBoosterPackS:
                 case ItemType.RandomNormalBoosterPackSS:
                 case ItemType.BigRandomBoosterPackE:
+                case ItemType.SeasonBoosterPack:
                     return true;
 
                 default:
@@ -703,6 +708,7 @@ namespace Sanakan.Extensions
                 case ItemType.RandomNormalBoosterPackSS:
                 case ItemType.RandomTitleBoosterPackSingleE:
                 case ItemType.BigRandomBoosterPackE:
+                case ItemType.SeasonBoosterPack:
                     return CardSource.Shop;
 
                 default:
@@ -710,35 +716,25 @@ namespace Sanakan.Extensions
             }
         }
 
-        public static List<RarityExcluded> RarityExcluded(this ItemType type)
+        public static List<Rarity> RarityExcluded(this ItemType type)
         {
-            var ex = new List<RarityExcluded>();
-
             switch (type)
             {
                 case ItemType.RandomTitleBoosterPackSingleE:
                 case ItemType.BigRandomBoosterPackE:
-                    ex.Add(new RarityExcluded { Rarity = Rarity.SS });
-                    ex.Add(new RarityExcluded { Rarity = Rarity.S });
-                    break;
+                    return new List<Rarity> { Rarity.SS, Rarity.S };
 
                 case ItemType.RandomNormalBoosterPackB:
                 case ItemType.RandomNormalBoosterPackA:
                 case ItemType.RandomNormalBoosterPackS:
-                    ex.Add(new RarityExcluded { Rarity = Rarity.SS });
-                    break;
+                    return new List<Rarity> { Rarity.SS };
 
                 case ItemType.RandomBoosterPackSingleE:
-                    ex.Add(new RarityExcluded { Rarity = Rarity.SS });
-                    ex.Add(new RarityExcluded { Rarity = Rarity.S });
-                    ex.Add(new RarityExcluded { Rarity = Rarity.A });
-                    break;
+                    return new List<Rarity> { Rarity.SS, Rarity.S, Rarity.A };
 
                 default:
-                    break;
+                    return new List<Rarity>();
             }
-
-            return ex;
         }
 
         public static Item ToItem(this ItemType type, long count = 1, Quality quality = Quality.Broken, bool forceQuality = false)
@@ -867,7 +863,7 @@ namespace Sanakan.Extensions
                 MinRarity = type.MinRarity(),
                 CardSourceFromPack = type.GetSource(),
                 IsCardFromPackTradable = type.IsTradable(),
-                RarityExcludedFromPack = type.RarityExcluded(),
+                ExcludedRarities = BoosterPack.RarityMask(type.RarityExcluded()),
             };
         }
 
@@ -938,7 +934,7 @@ namespace Sanakan.Extensions
             {
                 list.AddRange(Enumerable.Repeat(item.Item1, item.Item2));
             }
-            return list.Shuffle();
+            return list.RandomOrder();
         }
 
         public static List<T> ToRealList<T>(this IEnumerable<(T, int)> chances) => chances.ToRealEnumerable().ToList();

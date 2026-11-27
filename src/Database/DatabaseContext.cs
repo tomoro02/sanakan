@@ -1,7 +1,8 @@
 ﻿#pragma warning disable 1591
 
 using Microsoft.EntityFrameworkCore;
-using Pomelo.EntityFrameworkCore.MySql.Infrastructure;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Sanakan.Config;
 using Sanakan.Database.Models;
 using Sanakan.Database.Models.Analytics;
@@ -29,6 +30,12 @@ namespace Sanakan.Database
         // decks whose stored power is refreshed after the save (used by PowerActivity)
         public HashSet<ulong> PendingPowerDecks { get; set; }
 
+        // what the save changes in the game, counted after it succeeds (GameTelemetry)
+        public List<(string Metric, string Label, long Value, ulong NewPlayer)> PendingTelemetry { get; set; }
+
+        // what the next save also counts although it writes no row of it, e.g. a card discarded as soon as it was drawn
+        public List<(ulong Owner, string Metric, string Label, long Value)> TelemetryNotes { get; } = new();
+
         public DatabaseContext(IConfig config) : base()
         {
             _config = config;
@@ -44,10 +51,8 @@ namespace Sanakan.Database
         public DbSet<Item> Items { get; set; }
         public DbSet<BoosterPack> BoosterPacks { get; set; }
         public DbSet<CardPvPStats> CardPvPStats { get; set; }
-        public DbSet<BoosterPackCharacter> BoosterPackCharacters { get; set; }
         public DbSet<WishlistObject> Wishes { get; set; }
         public DbSet<Figure> Figures { get; set; }
-        public DbSet<RarityExcluded> RaritysExcludedFromPacks { get; set; }
         public DbSet<SelfRole> SelfRoles { get; set; }
         public DbSet<GuildOptions> Guilds { get; set; }
         public DbSet<LevelRole> LevelRoles { get; set; }
@@ -64,16 +69,31 @@ namespace Sanakan.Database
         public DbSet<PenaltyInfo> Penalties { get; set; }
         public DbSet<OwnedRole> OwnedRoles { get; set; }
         public DbSet<MuteModifier> MuteModifiers { get; set; }
-        public DbSet<UserAnalytics> UsersData { get; set; }
         public DbSet<SystemAnalytics> SystemData { get; set; }
         public DbSet<TransferAnalytics> TransferData { get; set; }
-        public DbSet<CommandsAnalytics> CommandsData { get; set; }
+        public DbSet<GameStat> GameStats { get; set; }
+        public DbSet<PlayerDay> PlayerDays { get; set; }
+        public DbSet<DuelResult> DuelResults { get; set; }
+        public DbSet<PvpDefeat> PvpDefeats { get; set; }
+        public DbSet<CardExchange> CardExchanges { get; set; }
+        public DbSet<CardExchangeCard> CardExchangeCards { get; set; }
+        public DbSet<PlayerName> PlayerNames { get; set; }
+        public DbSet<ScGift> ScGifts { get; set; }
+        public DbSet<LotteryResult> LotteryResults { get; set; }
         public DbSet<WishlistCount> WishlistCountData { get; set; }
         public DbSet<UserActivity> UserActivities { get; set; }
         public DbSet<TagCardRelation> TagCardRelations { get; set; }
         public DbSet<Tag> Tags { get; set; }
         public DbSet<UserApiKey> UserApiKeys { get; set; }
         public DbSet<IdempotencyRecord> IdempotencyRecords { get; set; }
+        public DbSet<LiftedPenalty> LiftedPenalties { get; set; }
+        public DbSet<UserProfile> UserProfiles { get; set; }
+        public DbSet<ProfileUnlock> ProfileUnlocks { get; set; }
+        public DbSet<ProfilePicture> ProfilePictures { get; set; }
+
+        public const string PictureKindSql = "CASE WHEN CustomImage IS NULL THEN (CASE WHEN Image IS NULL THEN 0 ELSE 1 END) ELSE (CASE WHEN IsAnimatedImage THEN 3 ELSE 2 END) END";
+        public const string CursedSql = "CASE WHEN Curse <> 0 THEN 1 ELSE 0 END";
+        public const string CardsRarityIndex = "IX_Cards_Rarity_Quality_BorderOverflow";
 
         protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
         {
@@ -81,11 +101,14 @@ namespace Sanakan.Database
             var builder = config.DatabaseProvider == global::Sanakan.Config.Model.DatabaseProvider.Sqlite
                 ? optionsBuilder.UseSqlite(config.ConnectionString)
                 : optionsBuilder.UseMySql(config.ConnectionString,
-                    new MySqlServerVersion(new System.Version(8, 0, 43)), opt => opt.EnableRetryOnFailure());
+                    new MySqlServerVersion(new System.Version(8, 4, 0)), opt => opt.EnableRetryOnFailure());
 
-            builder.AddInterceptors(DbActivity.Commands, DbActivity.Saves, PowerActivity.Interceptor, CacheActivity.Interceptor);
+            builder.AddInterceptors(DbActivity.Commands, DbActivity.Saves, PowerActivity.Interceptor, CacheActivity.Interceptor,
+                Services.GameTelemetry.Default.Interceptor);
             if (config.DatabaseProvider == global::Sanakan.Config.Model.DatabaseProvider.Sqlite)
                 builder.AddInterceptors(SqliteText.Interceptor);
+            else
+                builder.AddInterceptors(CardListHint.Interceptor);
         }
 
         public static async Task TestConnectionAsync(global::Sanakan.Config.Model.DatabaseProvider provider, string connectionString)
@@ -97,13 +120,69 @@ namespace Sanakan.Database
             await connection.OpenAsync();
         }
 
-        public void EnsureReady()
-        {
-            Database.EnsureCreated();
+        public const string BaselineMigration = "20261113000443_Baseline";
+        private const int MySqlTriggerNeedsSuper = 1419;
+        public static readonly TimeSpan MigrationCommandTimeout = TimeSpan.FromMinutes(30);
 
-            // WAL lets reads run while a write is in progress; the mode is stored in the database file
+        // SQLite gets its schema straight from the model; MySQL from the migrations
+        public void EnsureReady(ILogger logger = null)
+        {
             if (Database.IsSqlite())
+            {
+                Database.EnsureCreated();
+                // WAL lets reads run while a write is in progress; the mode is stored in the database file
                 Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL;");
+                return;
+            }
+
+            if (!_config.Get().MigrateOnStart)
+            {
+                var waiting = Database.GetPendingMigrations().ToList();
+                if (waiting.Count > 0)
+                    logger?.Log($"Database: {waiting.Count} migration(s) not applied, MigrateOnStart is off: {string.Join(", ", waiting)}");
+                return;
+            }
+
+            MarkBaselineOnOldDatabase(logger);
+            var pending = Database.GetPendingMigrations().ToList();
+            if (pending.Count == 0)
+                return;
+
+            logger?.Log($"Database: applying migration(s) {string.Join(", ", pending)}");
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            // rebuilding a big table (Utf8mb4 on Cards) runs well past the default 30 s
+            Database.SetCommandTimeout(MigrationCommandTimeout);
+            try
+            {
+                Database.Migrate();
+            }
+            catch (MySqlConnector.MySqlException ex) when (ex.Number == MySqlTriggerNeedsSuper)
+            {
+                logger?.Log("Database: with binary logging on, MySQL lets an account without SUPER create triggers only after "
+                    + "log_bin_trust_function_creators = 1 (my.cnf, [mysqld]); set it and start the bot again");
+                throw;
+            }
+            logger?.Log($"Database: migration(s) applied in {watch.Elapsed.TotalSeconds:0.0} s");
+        }
+
+        // a database made before the migrations (EnsureCreated, a dump of one) already has the baseline's tables
+        private void MarkBaselineOnOldDatabase(ILogger logger)
+        {
+            if (!Database.CanConnect())
+                return;
+
+            var history = this.GetService<IHistoryRepository>();
+            if (history.Exists() && history.GetAppliedMigrations().Count > 0)
+                return;
+
+            var hasUsers = Database.SqlQueryRaw<int>("SELECT COUNT(*) AS `Value` FROM information_schema.tables WHERE table_schema = DATABASE() AND LOWER(table_name) = 'users'")
+                .AsEnumerable().First() > 0;
+            if (!hasUsers)
+                return;
+
+            Database.ExecuteSqlRaw(history.GetCreateIfNotExistsScript());
+            Database.ExecuteSqlRaw(history.GetInsertScript(new HistoryRow(BaselineMigration, ProductInfo.GetVersion())));
+            logger?.Log($"Database: the existing schema is taken as {BaselineMigration}");
         }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -115,11 +194,6 @@ namespace Sanakan.Database
             {
                 entity.HasKey(e => e.Id);
                 entity.HasIndex(e => e.Shinden);
-                entity.HasIndex(e => e.ExpCnt);
-                entity.HasIndex(e => e.ScCnt);
-                entity.HasIndex(e => e.TcCnt);
-                entity.HasIndex(e => e.AcCnt);
-                entity.HasIndex(e => e.MessagesCnt);
             });
 
             modelBuilder.Entity<UserStats>(entity =>
@@ -153,7 +227,6 @@ namespace Sanakan.Database
             {
                 entity.HasKey(e => e.Id);
                 entity.HasIndex(e => e.DeckPower);
-                entity.HasIndex(e => e.CardsInDeck);
                 entity.HasIndex(e => e.WishlistIsPrivate);
 
                 entity.HasOne(e => e.User)
@@ -163,6 +236,8 @@ namespace Sanakan.Database
             modelBuilder.Entity<ExpContainer>(entity =>
             {
                 entity.HasKey(e => e.Id);
+                // the name of the existing index in the production database
+                entity.HasIndex(e => e.GameDeckId).IsUnique().HasDatabaseName("IX_ExpConteiners_GameDeckId");
 
                 entity.HasOne(e => e.GameDeck)
                     .WithOne(u => u.ExpContainer);
@@ -179,7 +254,7 @@ namespace Sanakan.Database
             modelBuilder.Entity<Tag>(entity =>
             {
                 entity.HasKey(e => e.Id);
-                entity.HasIndex(e => e.Name);
+                entity.HasIndex(e => e.GameDeckId).HasDatabaseName("GameDeckId");
 
                 entity.HasOne(e => e.GameDeck)
                     .WithMany(u => u.Tags);
@@ -188,7 +263,6 @@ namespace Sanakan.Database
             modelBuilder.Entity<Card>(entity =>
             {
                 entity.HasKey(e => e.Id);
-                entity.HasIndex(e => e.Active);
                 entity.HasIndex(e => e.Character);
                 entity.HasIndex(e => e.FromFigure);
                 entity.HasIndex(e => e.Unique);
@@ -196,6 +270,33 @@ namespace Sanakan.Database
                 entity.HasIndex(e => e.Affection);
                 entity.HasIndex(e => e.Dere);
                 entity.HasIndex(e => e.Health);
+                entity.HasIndex(e => e.Expedition);
+                // a player's active cards (duel, exchange); with the power the deck power refresh reads only the index.
+                // The plain deck index stays for reading a player's cards in id order
+                entity.HasIndex(e => new { e.GameDeckId, e.Active, e.CardPower });
+                entity.HasIndex(e => e.GameDeckId);
+                // the card game profile counts a player's cards by these columns from the index alone
+                entity.HasIndex(e => new { e.GameDeckId, e.Rarity, e.FromFigure, e.Quality, e.RestartCnt });
+                // the site's card list sorts by the count and then the character
+                entity.HasIndex(e => new { e.WhoWantsCount, e.Character });
+                entity.HasIndex(e => new { e.AWhoWantsCount, e.Character });
+                // varchar instead of longtext keeps the text in the row, the text search counts its results from this index
+                entity.Property(e => e.Name).HasMaxLength(Card.NameMaxLength);
+                entity.Property(e => e.Title).HasMaxLength(Card.TextMaxLength);
+                entity.Property(e => e.Image).HasMaxLength(Card.TextMaxLength);
+                entity.Property(e => e.CustomImage).HasMaxLength(Card.TextMaxLength);
+                entity.Property(e => e.CustomBorder).HasMaxLength(Card.TextMaxLength);
+                entity.HasIndex(e => new { e.Name, e.Title });
+                // the most used sorts of the site's card lists, for all cards and for one player's
+                entity.Property(e => e.PictureKind).HasComputedColumnSql(PictureKindSql, stored: true);
+                entity.Property(e => e.Cursed).HasComputedColumnSql(CursedSql, stored: true);
+                entity.HasIndex(e => new { e.PictureKind, e.CustomImageDate, e.Id });
+                entity.HasIndex(e => new { e.GameDeckId, e.PictureKind, e.CustomImageDate, e.Id });
+                entity.HasIndex(e => new { e.GameDeckId, e.Character });
+                entity.HasIndex(e => new { e.GameDeckId, e.Fatigue });
+                entity.HasIndex(e => new { e.GameDeckId, e.Cursed });
+                // all cards sorted by rarity, read backwards for the reverse order
+                entity.HasIndex(e => new { e.Rarity, e.Quality, e.BorderOverflow }).IsDescending(true, false, false).HasDatabaseName(CardsRarityIndex);
 
                 entity.HasOne(e => e.GameDeck)
                     .WithMany(d => d.Cards);
@@ -227,6 +328,7 @@ namespace Sanakan.Database
                 entity.HasKey(e => e.Id);
 
                 entity.HasIndex(e => new { e.ObjectId, e.Type });
+                entity.HasIndex(e => e.Type);
 
                 entity.HasOne(e => e.GameDeck)
                     .WithMany(d => d.Wishes);
@@ -236,6 +338,7 @@ namespace Sanakan.Database
             {
                 entity.HasKey(e => e.Id);
                 entity.Property(e => e.Season).HasMaxLength(32);
+                entity.PrimitiveCollection(e => e.Characters).IsRequired();
 
                 entity.HasOne(e => e.GameDeck)
                     .WithMany(d => d.BoosterPacks);
@@ -244,25 +347,11 @@ namespace Sanakan.Database
             modelBuilder.Entity<CardPvPStats>(entity =>
             {
                 entity.HasKey(e => e.Id);
+                // the site profile counts the fights from the index alone
+                entity.HasIndex(e => new { e.GameDeckId, e.Type, e.Result });
 
                 entity.HasOne(e => e.GameDeck)
                     .WithMany(d => d.PvPStats);
-            });
-
-            modelBuilder.Entity<BoosterPackCharacter>(entity =>
-            {
-                entity.HasKey(e => e.Id);
-
-                entity.HasOne(e => e.BoosterPack)
-                    .WithMany(p => p.Characters);
-            });
-
-            modelBuilder.Entity<RarityExcluded>(entity =>
-            {
-                entity.HasKey(e => e.Id);
-
-                entity.HasOne(e => e.BoosterPack)
-                    .WithMany(p => p.RarityExcludedFromPack);
             });
 
             // GuildConfig
@@ -393,13 +482,6 @@ namespace Sanakan.Database
             });
 
             // Analytics
-            modelBuilder.Entity<UserAnalytics>(entity =>
-            {
-                entity.HasKey(e => e.Id);
-                entity.HasIndex(e => new { e.UserId, e.MeasureDate });
-                entity.HasIndex(e => new { e.GuildId, e.MeasureDate });
-            });
-
             modelBuilder.Entity<SystemAnalytics>(entity =>
             {
                 entity.HasKey(e => e.Id);
@@ -413,11 +495,71 @@ namespace Sanakan.Database
                 entity.HasIndex(e => e.ShindenId);
             });
 
-            modelBuilder.Entity<CommandsAnalytics>(entity =>
+            modelBuilder.Entity<GameStat>(entity =>
+            {
+                entity.HasKey(e => new { e.Date, e.Metric, e.Label });
+                entity.Property(e => e.Metric).HasMaxLength(64);
+                entity.Property(e => e.Label).HasMaxLength(Services.GameTelemetry.LabelLength);
+            });
+
+            modelBuilder.Entity<PlayerDay>(entity =>
+            {
+                entity.HasKey(e => new { e.Date, e.UserId });
+            });
+
+            modelBuilder.Entity<PvpDefeat>(entity =>
             {
                 entity.HasKey(e => e.Id);
+                // the revenge list reads one player's defeats of the day
                 entity.HasIndex(e => new { e.UserId, e.Date });
-                entity.HasIndex(e => new { e.GuildId, e.Date });
+            });
+
+            modelBuilder.Entity<DuelResult>(entity =>
+            {
+                entity.HasKey(e => e.Id);
+                entity.HasIndex(e => e.Date);
+                entity.Property(e => e.AttackerCards).HasMaxLength(100);
+                entity.Property(e => e.DefenderCards).HasMaxLength(100);
+                entity.Property(e => e.AttackerDeres).HasMaxLength(200);
+                entity.Property(e => e.DefenderDeres).HasMaxLength(200);
+            });
+
+            modelBuilder.Entity<CardExchange>(entity =>
+            {
+                entity.HasKey(e => e.Id);
+                entity.HasIndex(e => e.Date);
+                entity.HasIndex(e => e.User1Id);
+                entity.HasIndex(e => e.User2Id);
+                entity.HasIndex(e => e.MessageId).IsUnique();
+            });
+
+            modelBuilder.Entity<PlayerName>(entity =>
+            {
+                entity.HasKey(e => e.UserId);
+                entity.Property(e => e.UserId).ValueGeneratedNever();
+                entity.Property(e => e.Name).HasMaxLength(100);
+            });
+
+            modelBuilder.Entity<CardExchangeCard>(entity =>
+            {
+                entity.HasKey(e => new { e.ExchangeId, e.CardId });
+                entity.HasIndex(e => e.CardId);
+                entity.HasOne(e => e.Exchange).WithMany(e => e.Cards).HasForeignKey(e => e.ExchangeId);
+            });
+
+            modelBuilder.Entity<ScGift>(entity =>
+            {
+                entity.HasKey(e => e.Id);
+                entity.HasIndex(e => e.Date);
+                entity.HasIndex(e => e.FromUserId);
+                entity.HasIndex(e => e.ToUserId);
+            });
+
+            modelBuilder.Entity<LotteryResult>(entity =>
+            {
+                entity.HasKey(e => e.Id);
+                entity.HasIndex(e => e.Date);
+                entity.HasIndex(e => e.WinnerId);
             });
 
             // Other
@@ -457,6 +599,37 @@ namespace Sanakan.Database
                 entity.Property(e => e.RequestHash).HasMaxLength(64).IsRequired();
                 entity.HasIndex(e => new { e.Scope, e.Key }).IsUnique();
                 entity.HasIndex(e => e.CreatedAt);
+            });
+
+            modelBuilder.Entity<UserProfile>(entity =>
+            {
+                entity.HasKey(e => e.UserId);
+                entity.Property(e => e.Layout).HasMaxLength(Services.Profiles.ProfileCatalog.MaxLayoutJson);
+                entity.HasOne<User>().WithMany().HasForeignKey(e => e.UserId).OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<ProfileUnlock>(entity =>
+            {
+                entity.HasKey(e => new { e.UserId, e.Feature });
+                entity.Property(e => e.Feature).HasMaxLength(64);
+                entity.HasOne<User>().WithMany().HasForeignKey(e => e.UserId).OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<ProfilePicture>(entity =>
+            {
+                entity.HasKey(e => e.Id);
+                entity.HasIndex(e => e.UserId);
+                entity.Property(e => e.File).HasMaxLength(255);
+                entity.Property(e => e.Sha256).HasMaxLength(64);
+                entity.HasOne<User>().WithMany().HasForeignKey(e => e.UserId).OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<LiftedPenalty>(entity =>
+            {
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Key).HasMaxLength(64).IsRequired();
+                entity.Property(e => e.Roles).HasMaxLength(1000);
+                entity.HasIndex(e => e.Key).IsUnique();
             });
 
             if (Database.IsSqlite())

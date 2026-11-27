@@ -65,7 +65,7 @@ namespace Artifacts
             var client = await _api.AsSiteAsync();
             Assert.Equal(HttpStatusCode.OK, (await ApiServer.PostSiteEndpointAsync(client)).StatusCode);
 
-            _api.Config.Model.UserKeyApps.Single(x => x.Key == ApiServer.SiteKey).Permissions = ApiAppPermission.Info;
+            _api.Config.Model.UserKeyApps.Single(x => x.Key == ApiServer.SiteKey).Permissions = ApiAppPermission.Sansite;
 
             Assert.Equal(HttpStatusCode.Unauthorized, (await ApiServer.PostSiteEndpointAsync(client)).StatusCode);
         }
@@ -75,7 +75,7 @@ namespace Artifacts
         {
             var config = new FakeConfig();
             config.Model.UserKeyApps.Add(new ApiApp { Key = "a", Bearer = "site", Permissions = ApiAppPermission.Site });
-            config.Model.UserKeyApps.Add(new ApiApp { Key = "b", Bearer = "info", Permissions = ApiAppPermission.Info });
+            config.Model.UserKeyApps.Add(new ApiApp { Key = "b", Bearer = "info", Permissions = ApiAppPermission.Sansite });
 
             Assert.True(TokenChecks.IsSiteAppActive(config, "site"));
             Assert.False(TokenChecks.IsSiteAppActive(config, "info"));
@@ -106,7 +106,7 @@ namespace Artifacts
         {
             private readonly Func<DatabaseContext> _factory;
             public TestUserController(IExecutor executor, ISystemTime time, Func<DatabaseContext> factory)
-                : base(null, null, new ListLogger(), executor, new FakeConfig(), time, null, null, null) => _factory = factory;
+                : base(null, null, new ListLogger(), executor, new FakeConfig(), time, null) => _factory = factory;
             protected override DatabaseContext CreateDatabaseContext() => _factory();
         }
 
@@ -114,7 +114,7 @@ namespace Artifacts
         {
             private readonly Func<DatabaseContext> _factory;
             public TestPlayerController(IExecutor executor, ISystemTime time, SessionManager sessions, Func<DatabaseContext> factory)
-                : base(new FakeConfig(), time, executor, null, null, sessions) => _factory = factory;
+                : base(new FakeConfig(), time, executor, null, null, sessions, null) => _factory = factory;
             protected override DatabaseContext CreateDatabaseContext() => _factory();
         }
 
@@ -201,6 +201,31 @@ namespace Artifacts
             Assert.Equal(200, (await controller.SetWaifuAsync(wid)).StatusOf());
             Assert.Equal(77ul, Open().GameDecks.AsQueryable().Single(x => x.Id == DiscordId).Waifu);
         }
+
+        // only the chosen card and the cards of the previous favorite character are loaded
+        [Fact]
+        public async Task SetWaifu_LowersTheCardsOfThePreviousFavorite()
+        {
+            using (var db = Open())
+            {
+                db.GameDecks.AsQueryable().Single(x => x.Id == DiscordId).Waifu = 55;
+                db.Cards.Add(new Card { GameDeckId = DiscordId, Character = 55, Name = "Stara", Affection = 20, Rarity = Rarity.E, Dere = Dere.Deredere, Tags = new List<Tag>() });
+                db.Cards.Add(new Card { GameDeckId = DiscordId, Character = 66, Name = "Inna", Affection = 20, Rarity = Rarity.E, Dere = Dere.Deredere, Tags = new List<Tag>() });
+                db.SaveChanges();
+            }
+            using var client = new Discord.WebSocket.DiscordSocketClient();
+            using var sessions = new SessionManager(client, new FakeExecutor(), new ListLogger());
+            sessions.Initialize(new EmptyServiceProvider());
+            var controller = ControllerHarness.Attach(new TestPlayerController(_executor, _time, sessions, Open));
+            controller.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("DiscordId", DiscordId.ToString()), new Claim("Player", "waifu_player") }, "test"));
+            var wid = Open().Cards.AsQueryable().Single(x => x.GameDeckId == DiscordId && x.Character == 77).Id;
+
+            Assert.Equal(200, (await controller.SetWaifuAsync(wid)).StatusOf());
+
+            var cards = Open().Cards.AsQueryable().Where(x => x.GameDeckId == DiscordId).ToList();
+            Assert.Equal(15, cards.Single(x => x.Character == 55).Affection, 6);
+            Assert.Equal(20, cards.Single(x => x.Character == 66).Affection, 6);
+        }
     }
 
     public class BoosterPackValidationTests
@@ -224,9 +249,14 @@ namespace Artifacts
         {
             var controller = Controller();
 
-            Assert.Equal(500, (await controller.GiveShindenUserAPacksAsync(5, packs)).StatusOf());
-            Assert.Equal(500, (await controller.GiveShindenUserAPacksAndOpenAsync(5, packs)).StatusOf());
-            Assert.Equal(500, StatusOf(await controller.GiveUserAPacksAsync(5, packs)));
+            var give = await controller.GiveShindenUserAPacksAsync(5, packs, "key-1");
+            var open = await controller.GiveShindenUserAPacksAndOpenAsync(5, packs, "key-2");
+            var giveDiscord = await controller.GiveUserAPacksAsync(5, packs, "key-3");
+
+            Assert.Equal(400, give.StatusOf());
+            Assert.Equal(400, open.StatusOf());
+            Assert.Equal(400, StatusOf(giveDiscord));
+            Assert.All(new[] { give.Result, open.Result, giveDiscord }, x => Assert.Equal("Model is Invalid", ApiBody.Message(x)));
         }
 
         private static int? StatusOf(Microsoft.AspNetCore.Mvc.IActionResult result) => (result as Microsoft.AspNetCore.Mvc.ObjectResult)?.StatusCode;

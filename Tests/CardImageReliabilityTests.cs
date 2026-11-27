@@ -45,8 +45,8 @@ namespace Artifacts
         public async Task CharacterPicture_IsRetried_AfterTemporaryFailure()
         {
             var requests = 0;
-            // one failed attempt is the picture url plus its five extension variants
-            using var server = new LocalHttpServer(Flaky(6, 503, () => Interlocked.Increment(ref requests)));
+            // one failed attempt is the picture url plus the four other extension variants
+            using var server = new LocalHttpServer(Flaky(5, 503, () => Interlocked.Increment(ref requests)));
             var logger = new ListLogger();
 
             using var picture = await new ImageProcessing(null, null, true, logger).LoadCharacterPictureAsync(server.BaseUrl + "char.png", 77);
@@ -60,18 +60,18 @@ namespace Artifacts
         public async Task CharacterPicture_GivesUpAfterThreeAttempts_AndLogsCardAndUrl()
         {
             var requests = 0;
-            using var server = new LocalHttpServer(Flaky(int.MaxValue, 404, () => Interlocked.Increment(ref requests)));
+            using var server = new LocalHttpServer(Flaky(int.MaxValue, 500, () => Interlocked.Increment(ref requests)));
             var logger = new ListLogger();
             var url = server.BaseUrl + "char.png";
 
             var picture = await new ImageProcessing(null, null, true, logger).LoadCharacterPictureAsync(url, 2930843);
 
             Assert.Null(picture);
-            Assert.Equal(3 * 6, requests);
+            Assert.Equal(3 * 5, requests);
             var message = Assert.Single(logger.Messages);
             Assert.Contains("2930843", message);
             Assert.Contains(url, message);
-            Assert.Contains("HTTP 404", message);
+            Assert.Contains("HTTP 500", message);
             Assert.True(DiscordChannelLogger.ShouldSend(message));
             Assert.Equal(LogKind.Error, LoggerExtensions.Parse(message).Kind);
         }
@@ -79,16 +79,19 @@ namespace Artifacts
         [Theory]
         [InlineData(404)]
         [InlineData(410)]
-        public async Task CharacterPicture_PlayerImageGone_IsLoggedWithReason_ButNotSentToLogChannel(int status)
+        public async Task CharacterPicture_Gone_IsLoggedWithReason_ButNotSentToLogChannel(int status)
         {
+            // a picture missing on Shinden or set by the player that no longer exists
             var requests = 0;
             using var server = new LocalHttpServer(Flaky(int.MaxValue, status, () => Interlocked.Increment(ref requests)));
             var logger = new ListLogger();
             var url = server.BaseUrl + "char.png";
 
-            var picture = await new ImageProcessing(null, null, true, logger).LoadCharacterPictureAsync(url, 1704809, userImage: true);
+            var picture = await new ImageProcessing(null, null, true, logger).LoadCharacterPictureAsync(url, 1704809);
 
             Assert.Null(picture);
+            // one attempt: the url and the four other extensions, a missing picture is not retried
+            Assert.Equal(5, requests);
             var message = Assert.Single(logger.Messages);
             Assert.Contains("1704809", message);
             Assert.Contains(url, message);
@@ -98,13 +101,13 @@ namespace Artifacts
         }
 
         [Fact]
-        public async Task CharacterPicture_PlayerImageServerError_IsStillAnError()
+        public async Task CharacterPicture_ServerError_IsStillAnError()
         {
             var requests = 0;
             using var server = new LocalHttpServer(Flaky(int.MaxValue, 500, () => Interlocked.Increment(ref requests)));
             var logger = new ListLogger();
 
-            var picture = await new ImageProcessing(null, null, true, logger).LoadCharacterPictureAsync(server.BaseUrl + "char.png", 1, userImage: true);
+            var picture = await new ImageProcessing(null, null, true, logger).LoadCharacterPictureAsync(server.BaseUrl + "char.png", 1);
 
             Assert.Null(picture);
             Assert.Equal(LogKind.Error, LoggerExtensions.Parse(Assert.Single(logger.Messages)).Kind);
@@ -215,8 +218,29 @@ namespace Artifacts
             Assert.Null(await images.LoadCharacterPictureAsync(server.BaseUrl + "char.png", 1, pictures));
             Assert.Null(await images.LoadCharacterPictureAsync(server.BaseUrl + "char.png", 1, pictures));
 
-            Assert.Equal(3 * 6, requests);
+            Assert.Equal(5, requests);
             Assert.Single(logger.Messages);
+        }
+
+        [Fact]
+        public async Task CharacterPicture_ServerErrorThenMissingVariants_IsRetriedAndAnError()
+        {
+            // the picture url itself fails with 500, the extension variants answer 404: the failure may be temporary
+            var requests = 0;
+            using var server = new LocalHttpServer(ctx =>
+            {
+                Interlocked.Increment(ref requests);
+                ctx.Response.StatusCode = ctx.Request.Url.AbsolutePath.EndsWith("char.png") ? 500 : 404;
+                ctx.Response.Close();
+                return Task.CompletedTask;
+            });
+            var logger = new ListLogger();
+
+            var picture = await new ImageProcessing(null, null, true, logger).LoadCharacterPictureAsync(server.BaseUrl + "char.png", 3);
+
+            Assert.Null(picture);
+            Assert.Equal(3 * 5, requests);
+            Assert.Equal(LogKind.Error, LoggerExtensions.Parse(Assert.Single(logger.Messages)).Kind);
         }
 
         [Theory]
@@ -253,8 +277,34 @@ namespace Artifacts
 
         private static string[] Files(Card card) => new[]
         {
-            $"{Dir.Cards}/{card.Id}.webp", $"{Dir.CardsMiniatures}/{card.Id}.webp", $"{Dir.CardsInProfiles}/{card.Id}.webp",
+            $"{Dir.Cards}/{card.Id}.webp", $"{Dir.CardsInProfiles}/{card.Id}.webp",
         };
+
+        [Fact]
+        public async Task CardWithoutMiniature_IsNotRedrawnAndSmallGetsTheFullCard()
+        {
+            Dir.Create();
+            var card = new Card { Id = 991000000000UL + (ulong)Environment.TickCount64 % 1000000, Quality = Quality.Broken };
+            var images = new FakeImages();
+            var waifu = new Waifu(images, null, null, new ListLogger(), null, null, null, new FixedTime(), null, null, new FakeConfig());
+            try
+            {
+                foreach (var path in Files(card))
+                    File.WriteAllBytes(path, new byte[] { 1 });
+
+                Assert.Equal(Files(card)[0], await waifu.GenerateAndSaveCardAsync(card, CardImageType.Small));
+                Assert.Equal(Files(card)[0], await waifu.GenerateAndSaveCardAsync(card));
+
+                Assert.Equal(0, images.CardRenders);
+                Assert.Equal(0, images.ProfileRenders);
+                Assert.False(File.Exists($"{Dir.CardsMiniatures}/{card.Id}.webp"));
+            }
+            finally
+            {
+                foreach (var path in Files(card).Where(File.Exists))
+                    File.Delete(path);
+            }
+        }
 
         [Fact]
         public async Task HalfFailedGeneration_LaterCreatesMissingProfileImage_WithoutRedrawingTheCard()
@@ -267,7 +317,7 @@ namespace Artifacts
             {
                 await waifu.GenerateAndSaveCardAsync(card);
                 Assert.True(File.Exists(Files(card)[0]));
-                Assert.False(File.Exists(Files(card)[2]));
+                Assert.False(File.Exists(Files(card)[1]));
 
                 await waifu.GenerateAndSaveCardAsync(card);
 

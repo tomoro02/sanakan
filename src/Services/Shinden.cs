@@ -123,22 +123,38 @@ namespace Sanakan.Services
             }
         }
 
-        public async Task<List<IRelation>> GetCharactersFromTitleAsync(ulong titleId)
+        // the character's picture on Shinden now, null when it has none or Shinden does not answer
+        public async Task<string> GetCurrentPictureAsync(ulong characterId)
         {
+            var info = await GetCharacterInfoAsync(characterId);
+            return info != null && info.HasImage ? info.PictureUrl : null;
+        }
+
+        public async Task<List<IRelation>> GetCharactersFromTitleAsync(ulong titleId)
+            => (await GetCharactersFromTitleWithStatusAsync(titleId)).Characters;
+
+        // NotFound tells a title Shinden does not know from Shinden not answering (both give no characters)
+        public async Task<(List<IRelation> Characters, bool NotFound)> GetCharactersFromTitleWithStatusAsync(ulong titleId)
+        {
+            HttpStatusCode? code = null;
             try
             {
-                return await _titleCharacters.GetAsync(titleId, async () =>
+                var characters = await _titleCharacters.GetAsync(titleId, async () =>
                 {
                     var res = await _shClient.Title.GetCharactersAsync(titleId);
+                    code = res.Code;
                     return res.IsSuccessStatusCode() ? res.Body : null;
                 }, _time.Now());
+                return (characters, characters == null && code == HttpStatusCode.NotFound);
             }
             catch (Exception ex)
             {
                 _logger.LogError($"Shinden: GetCharactersFromTitle {titleId}: {ex.Message}");
-                return null;
+                return (null, false);
             }
         }
+
+        public bool HasFreshCharactersFromTitle(ulong titleId) => _titleCharacters.IsFresh(titleId, _time.Now());
 
         public async Task<ITitleInfo> GetInfoFromTitleAsync(ulong titleId)
         {
@@ -157,10 +173,11 @@ namespace Sanakan.Services
             }
         }
 
-        // null when the user does not exist, throws when shinden is unreachable and the name was never seen
+        // null when the user does not exist, throws when shinden is unreachable and the name was never seen;
+        // a name older than a day is returned at once and refreshed in the background
         public Task<string> GetUserNameAsync(ulong shindenId)
         {
-            return _userNames.GetAsync(shindenId, async () =>
+            return _userNames.GetStaleAndRefreshAsync(shindenId, async () =>
             {
                 var res = await _shClient.User.GetAsync(shindenId);
                 return res.IsSuccessStatusCode() ? res.Body.Name : null;
@@ -279,59 +296,75 @@ namespace Sanakan.Services
         public async Task<List<CharacterWithTitle>> GetTitlesForCharactersAsync(IEnumerable<IPersonSearch> characters)
         {
             // ograniczamy równoległość, aby nie zalać API Shindena
-            using (var gate = new SemaphoreSlim(5))
+            return await BoundedParallel.SelectAsync(characters, BoundedParallel.ShindenLookups, async ch =>
             {
-                var tasks = characters.Select(async ch =>
+                var entity = new CharacterWithTitle
                 {
-                    await gate.WaitAsync().ConfigureAwait(false);
-                    try
-                    {
-                        var entity = new CharacterWithTitle
-                        {
-                            Character = ch,
-                            Title = string.Empty
-                        };
+                    Character = ch,
+                    Title = string.Empty
+                };
 
-                        var info = await GetCharacterInfoAsync(ch.Id).ConfigureAwait(false);
-                        if (info != null)
-                        {
-                            entity.Title = info?.Relations?.OrderBy(x => x.Id)?.FirstOrDefault()?.Title ?? string.Empty;
-                        }
+                var info = await GetCharacterInfoAsync(ch.Id).ConfigureAwait(false);
+                var relation = info?.Relations?.OrderBy(x => x.Id)?.FirstOrDefault();
+                if (relation != null)
+                {
+                    entity.Title = relation.Title ?? string.Empty;
+                    entity.TitleId = relation.TitleId;
+                }
 
-                        return entity;
-                    }
-                    finally
-                    {
-                        gate.Release();
-                    }
-                }).ToList();
-
-                return new List<CharacterWithTitle>(await Task.WhenAll(tasks).ConfigureAwait(false));
-            }
+                return entity;
+            }).ConfigureAwait(false);
         }
 
-        public string[] GetSearchResponse(IEnumerable<object> list, string title)
+        private const int SearchPageLength = 4000;
+
+        public static string SearchLink(string text, string url)
         {
-            string temp = "";
-            int messageNr = 0;
-            var toSend = new List<string> { $"{title}\n```ini\n" };
+            var safe = Discord.Format.Sanitize((text ?? "").Trim().TrimToLength(200)).Replace("[", "\\[").Replace("]", "\\]");
+            return $"[{(string.IsNullOrEmpty(safe) ? "?" : safe)}]({url})";
+        }
+
+        public static string TitleSearchLine(IQuickSearch title) => SearchLink(title.Title, Url.GetTitleURL(title.Id));
+
+        public static string CharacterSearchLine(CharacterWithTitle character)
+        {
+            var line = SearchLink(character.Character.ToString(), Url.GetCharacterURL(character.Character.Id));
+            if (string.IsNullOrWhiteSpace(character.Title))
+                return line;
+
+            var title = character.TitleId == 0
+                ? Discord.Format.Sanitize(character.Title.Trim().TrimToLength(200))
+                : SearchLink(character.Title, Url.GetTitleURL(character.TitleId));
+
+            return $"{line} ({title})";
+        }
+
+        public Discord.Embed[] GetSearchResponse(IEnumerable<string> lines, string title)
+        {
+            var pages = new List<string>();
+            var page = $"{title}\n\n";
             int i = 0;
 
-            foreach (var item in list)
+            foreach (var line in lines)
             {
-                temp += $"[{++i}] {item}\n";
-                if (temp.Length > 1800)
+                var entry = $"**{++i}.** {line}\n";
+                if (page.Length + entry.Length > SearchPageLength)
                 {
-                    toSend[messageNr] += "\n```";
-                    toSend.Add($"```ini\n[{i}] {item}\n");
-                    messageNr++;
-                    temp = "";
+                    pages.Add(page);
+                    page = "";
                 }
-                else toSend[messageNr] += $"[{i}] {item}\n";
+                page += entry;
             }
-            toSend[messageNr] += "```\nNapisz `koniec`, aby zamknąć menu.";
 
-            return toSend.ToArray();
+            const string close = "\nNapisz `koniec`, aby zamknąć menu.";
+            if (page.Length + close.Length > SearchPageLength)
+            {
+                pages.Add(page);
+                page = "";
+            }
+            pages.Add(page + close);
+
+            return pages.Select(x => x.ToEmbedMessage(EMType.Info).Build()).ToArray();
         }
 
         public async Task SendSearchInfoAsync(SocketCommandContext context, string title, QuickSearchType type)
@@ -351,7 +384,11 @@ namespace Sanakan.Services
             }
 
             var list = res.Item3;
-            var toSend = GetSearchResponse(list, "Wybierz tytuł, który chcesz wyświetlić poprzez wpisanie numeru odpowiadającemu mu na liście.");
+            if (list == null || list.Count < 1)
+            {
+                await context.Channel.SendMessageAsync("", false, GetResponseFromSearchCode(HttpStatusCode.NotFound).ToEmbedMessage(EMType.Error).Build());
+                return;
+            }
 
             if (list.Count == 1)
             {
@@ -360,16 +397,17 @@ namespace Sanakan.Services
             }
             else
             {
+                var toSend = GetSearchResponse(list.Select(TitleSearchLine), "Wybierz tytuł, który chcesz wyświetlić poprzez wpisanie numeru odpowiadającemu mu na liście.");
                 session.SList = list;
                 await SendSearchResponseAsync(context, toSend, session);
             }
         }
 
-        public async Task SendSearchResponseAsync(SocketCommandContext context, string[] toSend, SearchSession session)
+        public async Task SendSearchResponseAsync(SocketCommandContext context, Discord.Embed[] toSend, SearchSession session)
         {
             var msg = new List<Discord.Rest.RestUserMessage>();
-            for (int index = 0; index < toSend.Length; index++)
-                if (toSend[index] != null) msg.Add(await context.Channel.SendMessageAsync(toSend[index]));
+            foreach (var embed in toSend)
+                msg.Add(await context.Channel.SendMessageAsync("", false, embed));
 
             session.Messages = msg.ToArray();
             await _session.TryAddSession(session);
@@ -387,11 +425,14 @@ namespace Sanakan.Services
             }
         }
 
-        public async Task<Stream> GetSiteStatisticAsync(ulong shindenId, SocketGuildUser user)
+        public async Task<Stream> GetSiteStatisticAsync(ulong shindenId, SocketGuildUser user, ImageProcessing.SiteStatsKind kind = ImageProcessing.SiteStatsKind.All)
         {
-            var (info, resLR, resLW) = await GetSiteStatisticDataAsync(shindenId);
+            var anime = kind != ImageProcessing.SiteStatsKind.Manga;
+            var manga = kind != ImageProcessing.SiteStatsKind.Anime;
+            var (info, resLR, resLW) = await GetSiteStatisticDataAsync(shindenId, anime, manga);
+            var shown = kind == ImageProcessing.SiteStatsKind.All ? info : new PartialUserInfo(info, anime, manga);
 
-            using (var image = await _img.GetSiteStatisticAsync(info, GetSiteStatisticColor(user), resLR, resLW))
+            using (var image = await _img.GetSiteStatisticAsync(shown, GetSiteStatisticColor(user), resLR, resLW, kind))
             {
                 return image.ToWebpStream();
             }
@@ -414,12 +455,13 @@ namespace Sanakan.Services
             return images;
         }
 
-        internal async Task<(IUserInfo Info, List<ILastReaded> LastReaded, List<ILastWatched> LastWatched)> GetSiteStatisticDataAsync(ulong shindenId)
+        internal async Task<(IUserInfo Info, List<ILastReaded> LastReaded, List<ILastWatched> LastWatched)> GetSiteStatisticDataAsync(ulong shindenId,
+            bool anime = true, bool manga = true)
         {
             // the requests do not depend on each other and none of them throws, failures are logged and give null
             var info = GetUserInfoAsync(shindenId);
-            var lastReaded = GetUserLastReadedAsync(shindenId);
-            var lastWatched = GetUserLastWatchedAsync(shindenId);
+            var lastReaded = manga ? GetUserLastReadedAsync(shindenId) : Task.FromResult<List<ILastReaded>>(null);
+            var lastWatched = anime ? GetUserLastWatchedAsync(shindenId) : Task.FromResult<List<ILastWatched>>(null);
             await Task.WhenAll(info, lastReaded, lastWatched);
 
             var userInfo = await info;
@@ -429,7 +471,7 @@ namespace Sanakan.Services
         }
 
         private static Discord.Color GetSiteStatisticColor(SocketGuildUser user)
-            => user.Roles.OrderByDescending(x => x.Position).FirstOrDefault()?.Color ?? Discord.Color.DarkerGrey;
+            => user.Roles.OrderByDescending(x => x.Position).FirstOrDefault()?.Colors.PrimaryColor ?? Discord.Color.DarkerGrey;
 
         private sealed class PartialUserInfo : IUserInfo
         {

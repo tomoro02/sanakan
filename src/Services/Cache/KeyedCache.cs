@@ -26,8 +26,9 @@ namespace Sanakan.Services.Cache
         }
 
         private ConcurrentDictionary<TKey, Entry> _entries = new ConcurrentDictionary<TKey, Entry>();
+        private readonly ConcurrentDictionary<TKey, bool> _refreshing = new ConcurrentDictionary<TKey, bool>();
         private readonly SemaphoreSlim _saveLock = new SemaphoreSlim(1, 1);
-        private readonly object _loadLock = new object();
+        private readonly Lock _loadLock = new();
         private readonly TimeSpan _maxAge;
         private readonly TimeSpan _retryAfter;
         private readonly TimeSpan _keepFor;
@@ -51,6 +52,16 @@ namespace Sanakan.Services.Cache
 
         public int Count => _entries.Count;
 
+        // true when GetAsync would answer without calling fetch
+        public bool IsFresh(TKey key, DateTime now)
+        {
+            EnsureLoaded();
+            return _entries.TryGetValue(key, out var entry) && AnswersWithoutFetch(entry, now);
+        }
+
+        private bool AnswersWithoutFetch(Entry entry, DateTime now)
+            => now - entry.UpdatedAt < _maxAge || now - entry.FailedAt < _retryAfter || now - _failedAt < _retryAfter;
+
         public TValue Peek(TKey key)
         {
             EnsureLoaded();
@@ -63,7 +74,7 @@ namespace Sanakan.Services.Cache
         {
             EnsureLoaded();
             _entries.TryGetValue(key, out var entry);
-            if (entry != null && (now - entry.UpdatedAt < _maxAge || now - entry.FailedAt < _retryAfter || now - _failedAt < _retryAfter))
+            if (entry != null && AnswersWithoutFetch(entry, now))
                 return entry.Value;
 
             TValue value;
@@ -93,6 +104,26 @@ namespace Sanakan.Services.Cache
                 await SaveAsync(now).ConfigureAwait(false);
 
             return value;
+        }
+
+        // a stale value is returned at once and refreshed in the background, one refresh per key at a time;
+        // only a key never seen waits for the fetch
+        public Task<TValue> GetStaleAndRefreshAsync(TKey key, Func<Task<TValue>> fetch, DateTime now)
+        {
+            EnsureLoaded();
+            if (!_entries.TryGetValue(key, out var entry))
+                return GetAsync(key, fetch, now);
+
+            if (now - entry.UpdatedAt >= _maxAge && _refreshing.TryAdd(key, true))
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await GetAsync(key, fetch, now).ConfigureAwait(false); }
+                    catch (Exception) { }
+                    finally { _refreshing.TryRemove(key, out _); }
+                });
+            }
+            return Task.FromResult(entry.Value);
         }
 
         public async Task SaveAsync(DateTime now)
